@@ -1,0 +1,28 @@
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
+
+# Environment variables
+.env
+.env.*
+
+# Go
+server/bin/
+*.exe
+*.out
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+
+# Extension build artifacts
+extension/dist/
+extension/node_modules/
+
+skills/
