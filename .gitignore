@@ -3,9 +3,12 @@
 .vscode/
 .idea/
 
-# Environment variables
+# Local config & secrets
 .env
 .env.*
+config.json
+server/config.json
+*.local.json
 
 # Go
 server/bin/

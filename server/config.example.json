@@ -1,0 +1,18 @@
+{
+  "database": {
+    "host": "127.0.0.1",
+    "port": 5432,
+    "user": "cookie_bridge",
+    "password": "CHANGE_ME",
+    "dbname": "cookie_bridge",
+    "sslmode": "disable"
+  },
+  "listen_addr": "127.0.0.1:8080",
+  "max_body_bytes": 2097152,
+  "cors_allowed_origins": "*",
+  "read_timeout": "15s",
+  "write_timeout": "15s",
+  "idle_timeout": "60s",
+  "shutdown_timeout": "10s",
+  "log_level": "info"
+}
