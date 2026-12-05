@@ -49,7 +49,6 @@ cookie-bridge/
 │   ├── internal/       # Config, auth, models, repository, service, handlers
 │   ├── config.example.json
 │   └── Dockerfile
-├── sdk-python/         # Python client SDK for VPS scrapers (planned)
 ├── migrations/         # PostgreSQL schema & rollback SQL scripts
 │   ├── 001_init.sql
 │   ├── 001_init_down.sql
@@ -67,7 +66,6 @@ cookie-bridge/
 - [x] Go sync server, Bearer token auth, CLI token commands, and unit/integration tests (`server/`)
 - [x] Chrome Manifest V3 extension with per-site permission prompt & background sync (`extension/`)
 - [x] Read API (`GET /api/v1/cookies`, `GET /api/v1/cookies/sites`) with `cookies:read` token scope & `allowed_sites` enforcement
-- [ ] Python scraper SDK (`sdk-python/`)
 
 ---
 
