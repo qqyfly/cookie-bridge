@@ -1,13 +1,18 @@
 import {
   allPermissionPatternsForSite,
+  getRegistrableDomain,
   isSiteSyncStatus,
+  siteOriginPermissionPattern,
   type Site,
   type SiteSyncStatus,
 } from './site';
 import { sortSitesNewestFirst } from './site-list';
+import { loadServerUrl } from '../settings/server-url';
+import { serverOriginPermissionPattern } from '../settings/sync-settings';
 
 const STORAGE_KEY = 'cookiesync.sites';
 const PENDING_SITE_KEY = 'cookiesync.pendingSite';
+export const REMEMBERED_PERMISSIONS_KEY = 'cookiesync.rememberedPermissions';
 
 export type SiteSyncStatePatch = {
   lastSyncedAt?: number;
@@ -39,8 +44,36 @@ export async function loadPendingSite(): Promise<Site | undefined> {
   return normalizeStoredSite(result[PENDING_SITE_KEY]);
 }
 
+export async function loadRememberedPermissionPatterns(): Promise<string[]> {
+  const result = await chrome.storage.local.get(REMEMBERED_PERMISSIONS_KEY);
+  const raw = result[REMEMBERED_PERMISSIONS_KEY] as unknown;
+  if (!Array.isArray(raw)) return [];
+  return Array.from(new Set(raw.filter((item): item is string => typeof item === 'string' && item.length > 0)));
+}
+
+export function shouldShowRegrantWarning(
+  origin: string,
+  rememberedPatterns: string[],
+  isActiveGranted = false,
+): boolean {
+  if (!origin) return false;
+  if (isActiveGranted) return true;
+  const pattern = siteOriginPermissionPattern(origin);
+  return rememberedPatterns.includes(pattern);
+}
+
+function mergeRememberedPatterns(existing: string[], pattern: string): string[] {
+  if (!pattern || existing.includes(pattern)) {
+    return existing;
+  }
+  return [...existing, pattern];
+}
+
 export async function finishPendingSite(site: Site, granted: boolean): Promise<Site[]> {
-  const currentSites = await loadSites();
+  const [currentSites, remembered] = await Promise.all([
+    loadSites(),
+    loadRememberedPermissionPatterns(),
+  ]);
   const updated = granted
     ? sortSitesNewestFirst([
       ...currentSites.filter((candidate) => candidate.origin !== site.origin),
@@ -48,23 +81,78 @@ export async function finishPendingSite(site: Site, granted: boolean): Promise<S
     ])
     : currentSites;
 
+  const nextRemembered = granted
+    ? mergeRememberedPatterns(remembered, siteOriginPermissionPattern(site.origin))
+    : remembered;
+
   await chrome.storage.local.set({
     [STORAGE_KEY]: updated,
     [PENDING_SITE_KEY]: null,
+    [REMEMBERED_PERMISSIONS_KEY]: nextRemembered,
   });
   return updated;
 }
 
+function matchesOriginBaseDomain(permissionPattern: string, targetBaseDomain: string): boolean {
+  if (!targetBaseDomain) return false;
+  const hostMatch = permissionPattern.match(/^[^:]+:\/\/([^/]+)\//i);
+  if (!hostMatch) return false;
+  const rawHost = hostMatch[1].replace(/^\*\./, '');
+  if (!rawHost || rawHost === '*') return false;
+  return getRegistrableDomain(rawHost) === targetBaseDomain;
+}
+
 export async function removeSiteAndPermission(origin: string): Promise<Site[]> {
-  const currentSites = await loadSites();
+  const [currentSites, remembered] = await Promise.all([
+    loadSites(),
+    loadRememberedPermissionPatterns(),
+  ]);
   const updated = currentSites.filter((site) => site.origin !== origin);
-  await saveSites(updated);
+  const nextRemembered = mergeRememberedPatterns(remembered, siteOriginPermissionPattern(origin));
+
+  await chrome.storage.local.set({
+    [STORAGE_KEY]: updated,
+    [REMEMBERED_PERMISSIONS_KEY]: nextRemembered,
+  });
+
   if (chrome?.permissions?.remove) {
     const stillNeeded = new Set(
       updated.flatMap((site) => allPermissionPatternsForSite(site.origin)),
     );
-    const toRemove = allPermissionPatternsForSite(origin)
+    try {
+      const serverUrl = await loadServerUrl();
+      if (serverUrl) {
+        stillNeeded.add(serverOriginPermissionPattern(serverUrl));
+      }
+    } catch {
+      // Ignore malformed/absent serverUrl when revoking site permission
+    }
+
+    const candidatePatterns = allPermissionPatternsForSite(origin)
       .filter((pattern) => !stillNeeded.has(pattern));
+
+    let toRemove = candidatePatterns;
+    if (typeof chrome.permissions.getAll === 'function') {
+      try {
+        const granted = await chrome.permissions.getAll();
+        const grantedOrigins = Array.isArray(granted?.origins) ? granted.origins : [];
+        const baseDomain = getRegistrableDomain(origin);
+        const remainingBaseDomains = new Set(
+          updated.map((site) => getRegistrableDomain(site.origin)).filter(Boolean),
+        );
+        toRemove = grantedOrigins.filter((pattern) => {
+          if (stillNeeded.has(pattern)) return false;
+          if (candidatePatterns.includes(pattern)) return true;
+          if (!remainingBaseDomains.has(baseDomain) && matchesOriginBaseDomain(pattern, baseDomain)) {
+            return true;
+          }
+          return false;
+        });
+      } catch {
+        toRemove = candidatePatterns;
+      }
+    }
+
     if (toRemove.length > 0) {
       await chrome.permissions.remove({ origins: toRemove });
     }

@@ -12,7 +12,7 @@
 body { margin: 0; width: 380px; min-height: 500px; background: #0c111a; }
 button, input { font: inherit; }
 button { cursor: pointer; }
-.popup-shell { padding: 22px; }
+.popup-shell { padding: 22px; position: relative; }
 .brand-row { display: flex; align-items: center; gap: 10px; position: relative; }
 .brand-mark { width: 38px; height: 38px; border-radius: 12px; object-fit: contain; }
 .eyebrow { margin: 0 0 2px; color: #7f8da3; font-size: 9px; font-weight: 800; letter-spacing: .16em; }
@@ -61,3 +61,86 @@ h1 { margin: 0; font-size: 19px; letter-spacing: -.03em; }
 .privacy-note { display: flex; gap: 8px; align-items: flex-start; margin-top: 18px; padding: 10px 1px 0; border-top: 1px solid #202a36; color: #768699; }
 .privacy-note span { color: #65cba9; font-size: 13px; }
 .privacy-note p { margin: 1px 0 0; font-size: 9px; line-height: 1.45; }
+
+.confirm-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  display: grid;
+  place-items: center;
+  padding: 18px;
+  background: rgba(6, 10, 16, 0.82);
+  backdrop-filter: blur(3px);
+}
+.confirm-dialog {
+  width: 100%;
+  padding: 16px;
+  border: 1px solid #594425;
+  border-radius: 13px;
+  background: #121a26;
+  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.55);
+}
+.confirm-badge {
+  display: inline-block;
+  padding: 3px 8px;
+  border: 1px solid #6b5026;
+  border-radius: 999px;
+  background: #271f13;
+  color: #f4be6a;
+  font-size: 10px;
+  font-weight: 700;
+}
+.confirm-dialog h2 {
+  margin: 10px 0 6px;
+  font-size: 14px;
+  color: #f3f6fb;
+}
+.confirm-copy {
+  margin: 0;
+  color: #cfd8e4;
+  font-size: 11px;
+  line-height: 1.45;
+}
+.confirm-copy code {
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: #1b2738;
+  color: #75dfbd;
+  font-size: 10px;
+}
+.confirm-note {
+  margin: 8px 0 0;
+  color: #93a3b7;
+  font-size: 10px;
+  line-height: 1.45;
+}
+.confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 14px;
+}
+.confirm-cancel-button {
+  padding: 7px 12px;
+  border: 1px solid #2d3b4e;
+  border-radius: 8px;
+  background: #172130;
+  color: #c5d0df;
+  font-size: 11px;
+  font-weight: 600;
+}
+.confirm-cancel-button:hover {
+  border-color: #465a75;
+}
+.confirm-allow-button {
+  padding: 7px 13px;
+  border: 0;
+  border-radius: 8px;
+  background: #ecae63;
+  color: #1f1404;
+  font-size: 11px;
+  font-weight: 750;
+}
+.confirm-allow-button:hover {
+  background: #f5be79;
+}

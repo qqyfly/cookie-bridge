@@ -4,9 +4,12 @@ import { createSite, normalizeSiteUrl, siteOriginPermissionPattern, type Site } 
 import {
   finishPendingSite,
   loadPendingSite,
+  loadRememberedPermissionPatterns,
   loadSites,
+  REMEMBERED_PERMISSIONS_KEY,
   removeSiteAndPermission,
   savePendingSite,
+  shouldShowRegrantWarning,
 } from '../../sites/site-store';
 import { loadSyncSettings } from '../../settings/sync-settings';
 import { readSiteCookies, readSiteListCookies } from '../../cookies/cookies';
@@ -28,7 +31,10 @@ function formatSiteMeta(site: Site): string {
 
 function Popup() {
   const [sites, setSites] = useState<Site[]>([]);
+  const [rememberedPatterns, setRememberedPatterns] = useState<string[]>([]);
   const [currentSite, setCurrentSite] = useState('');
+  const [currentSitePreAuthorized, setCurrentSitePreAuthorized] = useState(false);
+  const [regrantConfirmOrigin, setRegrantConfirmOrigin] = useState<string | null>(null);
   const [configured, setConfigured] = useState(false);
   const [syncInterval, setSyncInterval] = useState(30);
   const [error, setError] = useState('');
@@ -43,6 +49,12 @@ function Popup() {
     const refreshSites = () => {
       void loadSites().then((nextSites) => {
         if (active) setSites(nextSites);
+      });
+    };
+
+    const refreshRemembered = () => {
+      void loadRememberedPermissionPatterns().then((patterns) => {
+        if (active) setRememberedPatterns(patterns);
       });
     };
 
@@ -67,9 +79,13 @@ function Popup() {
             void triggerSyncNow(pendingSite.origin);
           }
         }
-        const settings = await loadSyncSettings();
+        const [settings, remembered] = await Promise.all([
+          loadSyncSettings(),
+          loadRememberedPermissionPatterns(),
+        ]);
         if (active) {
           setSites(storedSites);
+          setRememberedPatterns(remembered);
           setConfigured(Boolean(settings.serverUrl && settings.apiToken));
           setSyncInterval(settings.syncIntervalMinutes);
         }
@@ -83,6 +99,7 @@ function Popup() {
     const onStorageChanged = (changes: { [key: string]: chrome.storage.StorageChange }, area: string) => {
       if (area !== 'local') return;
       if (changes['cookiesync.sites']) refreshSites();
+      if (changes[REMEMBERED_PERMISSIONS_KEY]) refreshRemembered();
       if (changes['cookiesync.serverUrl'] || changes['cookiesync.apiToken'] || changes['cookiesync.syncIntervalMinutes']) {
         refreshSettings();
       }
@@ -106,6 +123,29 @@ function Popup() {
       }
     });
   }, []);
+
+  useEffect(() => {
+    let active = true;
+    if (!currentSite) {
+      setCurrentSitePreAuthorized(false);
+      return () => {
+        active = false;
+      };
+    }
+
+    const pattern = siteOriginPermissionPattern(currentSite);
+    void chrome.permissions.contains({ origins: [pattern] })
+      .then((contains) => {
+        if (active) setCurrentSitePreAuthorized(contains);
+      })
+      .catch(() => {
+        if (active) setCurrentSitePreAuthorized(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [currentSite, sites]);
 
   async function triggerSyncNow(origin?: string) {
     setError('');
@@ -144,21 +184,10 @@ function Popup() {
     }
   }
 
-  async function addCurrentSite() {
-    setError('');
-    setSyncMessage('');
-    if (!currentSite) {
-      setError('Open an HTTP or HTTPS website, then try again.');
-      return;
-    }
-    if (sites.some((site) => site.origin === currentSite)) {
-      setError('That website is already on your list.');
-      return;
-    }
-
+  async function executeAddSite(targetOrigin: string) {
     setAdding(true);
-    const permissionPattern = siteOriginPermissionPattern(currentSite);
-    const pendingSite = createSite(currentSite);
+    const permissionPattern = siteOriginPermissionPattern(targetOrigin);
+    const pendingSite = createSite(targetOrigin);
     try {
       // Request immediately from the click handler so Chrome can show its permission prompt.
       const permissionRequest = chrome.permissions.request({ origins: [permissionPattern] });
@@ -167,6 +196,9 @@ function Popup() {
       await pendingWrite;
       const updated = await finishPendingSite(pendingSite, granted);
       setSites(updated);
+      if (granted) {
+        setRememberedPatterns((prev) => (prev.includes(permissionPattern) ? prev : [...prev, permissionPattern]));
+      }
       if (!granted) {
         setError('Permission was not granted, so the website was not added.');
       } else if (configured) {
@@ -183,10 +215,44 @@ function Popup() {
     }
   }
 
+  function addCurrentSite() {
+    setError('');
+    setSyncMessage('');
+    if (!currentSite) {
+      setError('Open an HTTP or HTTPS website, then try again.');
+      return;
+    }
+    if (sites.some((site) => site.origin === currentSite)) {
+      setError('That website is already on your list.');
+      return;
+    }
+
+    if (shouldShowRegrantWarning(currentSite, rememberedPatterns, currentSitePreAuthorized)) {
+      setRegrantConfirmOrigin(currentSite);
+      return;
+    }
+
+    void executeAddSite(currentSite);
+  }
+
+  function handleCancelRegrant() {
+    setRegrantConfirmOrigin(null);
+    setError('Permission was not granted, so the website was not added.');
+  }
+
+  function handleConfirmRegrant() {
+    if (!regrantConfirmOrigin) return;
+    const origin = regrantConfirmOrigin;
+    setRegrantConfirmOrigin(null);
+    void executeAddSite(origin);
+  }
+
   async function removeSite(origin: string) {
     try {
       const updated = await removeSiteAndPermission(origin);
+      const pattern = siteOriginPermissionPattern(origin);
       setSites(updated);
+      setRememberedPatterns((prev) => (prev.includes(pattern) ? prev : [...prev, pattern]));
       setError('');
     } catch {
       setError('Could not remove that website.');
@@ -242,7 +308,7 @@ function Popup() {
       </section>
 
       <section className="add-form" aria-label="Add the current website">
-        <button className="add-current-button" type="button" onClick={() => void addCurrentSite()} disabled={!loaded || !currentSite || adding}>
+        <button className="add-current-button" type="button" onClick={() => addCurrentSite()} disabled={!loaded || !currentSite || adding}>
           {adding ? 'Requesting permission…' : 'Add current site'}
         </button>
         <p className="field-help" id="site-help">
@@ -297,6 +363,30 @@ function Popup() {
         <span aria-hidden="true">◇</span>
         <p>Cookies are only read and synced for sites you explicitly authorize. Cookie values are never logged.</p>
       </footer>
+
+      {regrantConfirmOrigin && (
+        <div className="confirm-overlay" role="alertdialog" aria-modal="true" aria-labelledby="regrant-title" aria-describedby="regrant-desc">
+          <div className="confirm-dialog">
+            <div className="confirm-badge">⚠ Permission warning</div>
+            <h2 id="regrant-title">Re-authorize website access?</h2>
+            <p id="regrant-desc" className="confirm-copy">
+              CookieSync will read and sync all cookies (including subdomains) for{' '}
+              <code>{siteOriginPermissionPattern(regrantConfirmOrigin)}</code>.
+            </p>
+            <p className="confirm-note">
+              Chrome remembers your previous permission for this domain and will skip its native dialog, so please confirm here before re-enabling access.
+            </p>
+            <div className="confirm-actions">
+              <button type="button" className="confirm-cancel-button" onClick={handleCancelRegrant}>
+                Cancel
+              </button>
+              <button type="button" className="confirm-allow-button" onClick={handleConfirmRegrant}>
+                Allow access
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </main>
   );
 }

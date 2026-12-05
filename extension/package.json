@@ -1,7 +1,7 @@
 {
   "name": "cookiesync",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "A Chrome extension for managing a user-selected website list.",
   "type": "module",
   "engines": {
