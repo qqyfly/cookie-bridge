@@ -2,6 +2,8 @@ package repository
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -11,7 +13,8 @@ import (
 	"github.com/cookie-bridge/server/internal/model"
 )
 
-// SyncRepository handles transactional multi-client cookie snapshot persistence.
+// SyncRepository handles transactional multi-client cookie snapshot persistence
+// and read queries over single JSONB array columns (`cookies_json`) per (user, client, site) row.
 type SyncRepository struct {
 	pool *pgxpool.Pool
 }
@@ -21,7 +24,8 @@ func NewSyncRepository(pool *pgxpool.Pool) *SyncRepository {
 	return &SyncRepository{pool: pool}
 }
 
-// SyncSiteCookies atomically persists a site's cookie snapshot for a specific (user, client, site).
+// SyncSiteCookies atomically persists a site's cookie snapshot as a JSONB array
+// on the (user, client, site) row in `site_sync_states`.
 // Concurrent requests from different clients proceed without blocking each other;
 // concurrent requests for the exact same (user, client, site) serialize via FOR UPDATE.
 func (r *SyncRepository) SyncSiteCookies(ctx context.Context, snap model.SyncSnapshot) (*model.SyncCookiesResponse, error) {
@@ -67,7 +71,7 @@ func (r *SyncRepository) SyncSiteCookies(ctx context.Context, snap model.SyncSna
 		return nil, fmt.Errorf("lock site sync state: %w", err)
 	}
 
-	// 3. Idempotent fast-path: skip cookie table writes when snapshot hash matches.
+	// 3. Idempotent fast-path: skip JSONB write when snapshot hash matches.
 	if existingHash != "" && existingHash == snap.ContentHash {
 		const touchStateSQL = `
 			UPDATE site_sync_states
@@ -93,27 +97,22 @@ func (r *SyncRepository) SyncSiteCookies(ctx context.Context, snap model.SyncSna
 		}, nil
 	}
 
-	// 4. Snapshot changed: reconcile removed cookies and upsert active cookies.
-	if len(snap.Cookies) == 0 {
-		const clearCookiesSQL = `
-			DELETE FROM cookies
-			WHERE user_id = $1 AND client_id = $2 AND site_domain = $3
-		`
-		if _, err := tx.Exec(ctx, clearCookiesSQL, snap.UserID, snap.ClientID, snap.SiteDomain); err != nil {
-			return nil, fmt.Errorf("clear site cookies: %w", err)
-		}
-	} else {
-		if err := reconcileCookies(ctx, tx, snap); err != nil {
-			return nil, err
-		}
+	// 4. Snapshot changed: serialize full cookie list as a JSON array and persist in one row.
+	cookiesPayload := snap.Cookies
+	if cookiesPayload == nil {
+		cookiesPayload = []model.NormalizedCookie{}
+	}
+	cookiesJSON, err := json.Marshal(cookiesPayload)
+	if err != nil {
+		return nil, fmt.Errorf("marshal cookies json: %w", err)
 	}
 
-	// 5. Update sync state metadata and commit.
 	const updateStateSQL = `
 		UPDATE site_sync_states
 		SET cookie_count     = $4,
 		    content_hash     = $5,
-		    client_synced_at = $6,
+		    cookies_json     = $6::jsonb,
+		    client_synced_at = $7,
 		    server_synced_at = NOW()
 		WHERE user_id = $1 AND client_id = $2 AND site_domain = $3
 		RETURNING server_synced_at
@@ -125,6 +124,7 @@ func (r *SyncRepository) SyncSiteCookies(ctx context.Context, snap model.SyncSna
 		snap.SiteDomain,
 		len(snap.Cookies),
 		snap.ContentHash,
+		cookiesJSON,
 		snap.ClientSyncedAt,
 	).Scan(&serverSyncedAt); err != nil {
 		return nil, fmt.Errorf("update sync state: %w", err)
@@ -144,102 +144,117 @@ func (r *SyncRepository) SyncSiteCookies(ctx context.Context, snap model.SyncSna
 	}, nil
 }
 
-func reconcileCookies(ctx context.Context, tx pgx.Tx, snap model.SyncSnapshot) error {
-	incomingKeys := make(map[string]struct{}, len(snap.Cookies))
-	for _, c := range snap.Cookies {
-		incomingKeys[cookieIdentityKey(c.Domain, c.Path, c.Name)] = struct{}{}
+// GetLatestSiteCookies retrieves a site's JSONB cookie snapshot for userID.
+// When clientID is empty, it selects the most recently synced non-empty client snapshot
+// (matching v_latest_site_cookies). When clientID is provided, it reads that specific client's row.
+func (r *SyncRepository) GetLatestSiteCookies(ctx context.Context, userID, siteDomain, clientID string) (*model.StoredSiteSnapshot, error) {
+	var (
+		row        pgx.Row
+		rawCookies []byte
+	)
+
+	if clientID != "" {
+		const byClientSQL = `
+			SELECT s.user_id, s.site_domain, s.client_id::text, cl.client_name,
+			       s.cookie_count, s.cookies_json, s.client_synced_at, s.server_synced_at
+			FROM site_sync_states s
+			JOIN clients cl
+			  ON cl.user_id = s.user_id
+			 AND cl.id = s.client_id
+			WHERE s.user_id = $1
+			  AND s.site_domain = $2
+			  AND s.client_id = $3::uuid
+		`
+		row = r.pool.QueryRow(ctx, byClientSQL, userID, siteDomain, clientID)
+	} else {
+		const latestClientSQL = `
+			SELECT s.user_id, s.site_domain, s.client_id::text, cl.client_name,
+			       s.cookie_count, s.cookies_json, s.client_synced_at, s.server_synced_at
+			FROM site_sync_states s
+			JOIN clients cl
+			  ON cl.user_id = s.user_id
+			 AND cl.id = s.client_id
+			WHERE s.user_id = $1
+			  AND s.site_domain = $2
+			  AND s.cookie_count > 0
+			  AND jsonb_array_length(s.cookies_json) > 0
+			ORDER BY s.server_synced_at DESC
+			LIMIT 1
+		`
+		row = r.pool.QueryRow(ctx, latestClientSQL, userID, siteDomain)
 	}
 
-	// Identify cookies present in DB that were removed or expired in the browser snapshot.
-	const selectExistingSQL = `
-		SELECT id, domain, path, name
-		FROM cookies
-		WHERE user_id = $1 AND client_id = $2 AND site_domain = $3
-	`
-	rows, err := tx.Query(ctx, selectExistingSQL, snap.UserID, snap.ClientID, snap.SiteDomain)
+	var snap model.StoredSiteSnapshot
+	err := row.Scan(
+		&snap.UserID,
+		&snap.SiteDomain,
+		&snap.ClientID,
+		&snap.ClientName,
+		&snap.CookieCount,
+		&rawCookies,
+		&snap.ClientSyncedAt,
+		&snap.ServerSyncedAt,
+	)
 	if err != nil {
-		return fmt.Errorf("query existing cookies: %w", err)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, model.ErrSnapshotNotFound
+		}
+		return nil, fmt.Errorf("query site cookies: %w", err)
 	}
 
-	var staleIDs []int64
-	for rows.Next() {
-		var (
-			id     int64
-			domain string
-			path   string
-			name   string
-		)
-		if scanErr := rows.Scan(&id, &domain, &path, &name); scanErr != nil {
-			rows.Close()
-			return fmt.Errorf("scan existing cookie key: %w", scanErr)
-		}
-		if _, keep := incomingKeys[cookieIdentityKey(domain, path, name)]; !keep {
-			staleIDs = append(staleIDs, id)
+	if len(rawCookies) > 0 {
+		if err := json.Unmarshal(rawCookies, &snap.Cookies); err != nil {
+			return nil, fmt.Errorf("unmarshal cookies json: %w", err)
 		}
 	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return fmt.Errorf("iterate existing cookies: %w", err)
+	if snap.Cookies == nil {
+		snap.Cookies = []model.NormalizedCookie{}
 	}
-	rows.Close()
-
-	if len(staleIDs) > 0 {
-		if _, err := tx.Exec(ctx, `DELETE FROM cookies WHERE id = ANY($1)`, staleIDs); err != nil {
-			return fmt.Errorf("delete stale cookies: %w", err)
-		}
-	}
-
-	// Batch upsert all incoming cookies.
-	const upsertCookieSQL = `
-		INSERT INTO cookies (
-			user_id, client_id, site_domain,
-			name, value, domain, path, expires_at,
-			http_only, secure, same_site, host_only, is_session, updated_at
-		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW())
-		ON CONFLICT (user_id, client_id, site_domain, domain, path, name) DO UPDATE
-		SET value      = EXCLUDED.value,
-		    expires_at = EXCLUDED.expires_at,
-		    http_only  = EXCLUDED.http_only,
-		    secure     = EXCLUDED.secure,
-		    same_site  = EXCLUDED.same_site,
-		    host_only  = EXCLUDED.host_only,
-		    is_session = EXCLUDED.is_session,
-		    updated_at = NOW()
-	`
-	batch := &pgx.Batch{}
-	for _, c := range snap.Cookies {
-		batch.Queue(upsertCookieSQL,
-			snap.UserID,
-			snap.ClientID,
-			snap.SiteDomain,
-			c.Name,
-			c.Value,
-			c.Domain,
-			c.Path,
-			c.ExpiresAt,
-			c.HTTPOnly,
-			c.Secure,
-			c.SameSite,
-			c.HostOnly,
-			c.IsSession,
-		)
-	}
-
-	br := tx.SendBatch(ctx, batch)
-	for i := 0; i < len(snap.Cookies); i++ {
-		if _, execErr := br.Exec(); execErr != nil {
-			_ = br.Close()
-			return fmt.Errorf("batch upsert cookie[%d]: %w", i, execErr)
-		}
-	}
-	if closeErr := br.Close(); closeErr != nil {
-		return fmt.Errorf("close cookie batch: %w", closeErr)
-	}
-
-	return nil
+	return &snap, nil
 }
 
-func cookieIdentityKey(domain, path, name string) string {
-	return domain + "\x00" + path + "\x00" + name
+// ListUserSyncedSites returns metadata for the latest non-empty snapshot of each synced site for userID.
+func (r *SyncRepository) ListUserSyncedSites(ctx context.Context, userID string) ([]model.SyncedSiteSummary, error) {
+	const q = `
+		SELECT DISTINCT ON (s.site_domain)
+		       s.site_domain,
+		       s.client_id::text,
+		       cl.client_name,
+		       s.cookie_count,
+		       s.client_synced_at,
+		       s.server_synced_at
+		FROM site_sync_states s
+		JOIN clients cl
+		  ON cl.user_id = s.user_id
+		 AND cl.id = s.client_id
+		WHERE s.user_id = $1
+		  AND s.cookie_count > 0
+		  AND jsonb_array_length(s.cookies_json) > 0
+		ORDER BY s.site_domain ASC, s.server_synced_at DESC
+	`
+	rows, err := r.pool.Query(ctx, q, userID)
+	if err != nil {
+		return nil, fmt.Errorf("list synced sites: %w", err)
+	}
+	defer rows.Close()
+
+	sites := make([]model.SyncedSiteSummary, 0)
+	for rows.Next() {
+		var item model.SyncedSiteSummary
+		if err := rows.Scan(
+			&item.SiteDomain,
+			&item.ClientID,
+			&item.ClientName,
+			&item.CookieCount,
+			&item.ClientSyncedAt,
+			&item.ServerSyncedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan synced site summary: %w", err)
+		}
+		sites = append(sites, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate synced sites: %w", err)
+	}
+	return sites, nil
 }

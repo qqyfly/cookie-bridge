@@ -40,9 +40,13 @@ func (s *testTokenStore) FindByHash(_ context.Context, hash string) (*model.Toke
 
 func (s *testTokenStore) TouchLastUsed(_ context.Context, _ string) error { return nil }
 
-type testSyncStore struct{}
+type testSyncStore struct {
+	lastSnap *model.SyncSnapshot
+}
 
-func (testSyncStore) SyncSiteCookies(_ context.Context, snap model.SyncSnapshot) (*model.SyncCookiesResponse, error) {
+func (s *testSyncStore) SyncSiteCookies(_ context.Context, snap model.SyncSnapshot) (*model.SyncCookiesResponse, error) {
+	copySnap := snap
+	s.lastSnap = &copySnap
 	return &model.SyncCookiesResponse{
 		Status:         "synced",
 		SiteDomain:     snap.SiteDomain,
@@ -50,6 +54,38 @@ func (testSyncStore) SyncSiteCookies(_ context.Context, snap model.SyncSnapshot)
 		CookieCount:    len(snap.Cookies),
 		ContentHash:    snap.ContentHash,
 		ServerSyncedAt: time.Now().UTC(),
+	}, nil
+}
+
+func (s *testSyncStore) GetLatestSiteCookies(_ context.Context, userID, siteDomain, _ string) (*model.StoredSiteSnapshot, error) {
+	if s.lastSnap == nil || s.lastSnap.UserID != userID || s.lastSnap.SiteDomain != siteDomain {
+		return nil, model.ErrSnapshotNotFound
+	}
+	return &model.StoredSiteSnapshot{
+		UserID:         s.lastSnap.UserID,
+		SiteDomain:     s.lastSnap.SiteDomain,
+		ClientID:       s.lastSnap.ClientID,
+		ClientName:     s.lastSnap.ClientName,
+		CookieCount:    len(s.lastSnap.Cookies),
+		Cookies:        s.lastSnap.Cookies,
+		ClientSyncedAt: s.lastSnap.ClientSyncedAt,
+		ServerSyncedAt: time.Now().UTC(),
+	}, nil
+}
+
+func (s *testSyncStore) ListUserSyncedSites(_ context.Context, userID string) ([]model.SyncedSiteSummary, error) {
+	if s.lastSnap == nil || s.lastSnap.UserID != userID {
+		return []model.SyncedSiteSummary{}, nil
+	}
+	return []model.SyncedSiteSummary{
+		{
+			SiteDomain:     s.lastSnap.SiteDomain,
+			ClientID:       s.lastSnap.ClientID,
+			ClientName:     s.lastSnap.ClientName,
+			CookieCount:    len(s.lastSnap.Cookies),
+			ClientSyncedAt: s.lastSnap.ClientSyncedAt,
+			ServerSyncedAt: time.Now().UTC(),
+		},
 	}, nil
 }
 
@@ -82,14 +118,16 @@ func TestHTTPServerEndToEndWithStubs(t *testing.T) {
 		},
 	}
 
-	syncSvc := service.NewSyncService(testSyncStore{})
+	memStore := &testSyncStore{}
+	syncSvc := service.NewSyncService(memStore)
+	readSvc := service.NewCookieReadService(memStore)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	cfg := config.Config{
 		MaxBodyBytes:       1 << 20,
 		CORSAllowedOrigins: "*",
 	}
 
-	srv := httptest.NewServer(buildHTTPHandler(testPinger{}, tokenStore, syncSvc, cfg, logger))
+	srv := httptest.NewServer(buildHTTPHandler(testPinger{}, tokenStore, syncSvc, readSvc, cfg, logger))
 	defer srv.Close()
 
 	// 1. /healthz works without auth
@@ -164,6 +202,65 @@ func TestHTTPServerEndToEndWithStubs(t *testing.T) {
 	if res.StatusCode != http.StatusMethodNotAllowed {
 		t.Fatalf("GET /sync status = %d, want 405", res.StatusCode)
 	}
+
+	// 7. Unauthenticated GET /api/v1/cookies -> 401
+	res, err = http.Get(srv.URL + "/api/v1/cookies?site_domain=example.com")
+	if err != nil {
+		t.Fatalf("GET /cookies unauth: %v", err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("GET /cookies unauth status = %d, want 401", res.StatusCode)
+	}
+
+	// 8. Write-only token cannot GET /api/v1/cookies or /api/v1/cookies/sites -> 403
+	reqWriteRead, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/v1/cookies?site_domain=example.com", nil)
+	reqWriteRead.Header.Set("Authorization", "Bearer "+writeRaw)
+	res, err = http.DefaultClient.Do(reqWriteRead)
+	if err != nil {
+		t.Fatalf("GET /cookies write-only: %v", err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusForbidden {
+		t.Fatalf("GET /cookies write-only status = %d, want 403", res.StatusCode)
+	}
+
+	// 9. Read token succeeds on GET /api/v1/cookies and GET /api/v1/cookies/sites -> 200
+	reqScraper, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/v1/cookies?site_domain=example.com", nil)
+	reqScraper.Header.Set("Authorization", "Bearer "+readRaw)
+	res, err = http.DefaultClient.Do(reqScraper)
+	if err != nil {
+		t.Fatalf("GET /cookies read: %v", err)
+	}
+	var readBody model.GetCookiesResponse
+	_ = json.NewDecoder(res.Body).Decode(&readBody)
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK || readBody.CookieCount != 1 || readBody.CookieHeader != "sid=v" {
+		t.Fatalf("unexpected /cookies response: status=%d body=%+v", res.StatusCode, readBody)
+	}
+
+	reqSites, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/v1/cookies/sites", nil)
+	reqSites.Header.Set("Authorization", "Bearer "+readRaw)
+	res, err = http.DefaultClient.Do(reqSites)
+	if err != nil {
+		t.Fatalf("GET /cookies/sites read: %v", err)
+	}
+	var sitesBody model.ListSyncedSitesResponse
+	_ = json.NewDecoder(res.Body).Decode(&sitesBody)
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK || len(sitesBody.Sites) != 1 || sitesBody.Sites[0].SiteDomain != "example.com" {
+		t.Fatalf("unexpected /cookies/sites response: status=%d body=%+v", res.StatusCode, sitesBody)
+	}
+
+	// 10. Wrong HTTP method on /api/v1/cookies -> 405
+	res, err = http.Post(srv.URL+"/api/v1/cookies", "application/json", nil)
+	if err != nil {
+		t.Fatalf("POST /cookies: %v", err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /cookies status = %d, want 405", res.StatusCode)
+	}
 }
 
 func TestHTTPServerLivePostgreSQLIntegration(t *testing.T) {
@@ -211,6 +308,7 @@ func TestHTTPServerLivePostgreSQLIntegration(t *testing.T) {
 	tokenRepo := repository.NewTokenRepository(pool)
 	syncRepo := repository.NewSyncRepository(pool)
 	syncSvc := service.NewSyncService(syncRepo)
+	readSvc := service.NewCookieReadService(syncRepo)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
 	rawToken, prefix, hash, err := auth.GenerateToken()
@@ -229,7 +327,7 @@ func TestHTTPServerLivePostgreSQLIntegration(t *testing.T) {
 		t.Fatalf("CreateToken: %v", err)
 	}
 
-	srv := httptest.NewServer(buildHTTPHandler(pool, tokenRepo, syncSvc, cfg, logger))
+	srv := httptest.NewServer(buildHTTPHandler(pool, tokenRepo, syncSvc, readSvc, cfg, logger))
 	defer srv.Close()
 
 	// 1. /healthz reports DB up
@@ -327,6 +425,7 @@ func TestHTTPMultiDomainSequentialCookieBatchesIntegration(t *testing.T) {
 	tokenRepo := repository.NewTokenRepository(pool)
 	syncRepo := repository.NewSyncRepository(pool)
 	syncSvc := service.NewSyncService(syncRepo)
+	readSvc := service.NewCookieReadService(syncRepo)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
 	rawToken, prefix, hash, err := auth.GenerateToken()
@@ -343,7 +442,7 @@ func TestHTTPMultiDomainSequentialCookieBatchesIntegration(t *testing.T) {
 		t.Fatalf("CreateToken: %v", err)
 	}
 
-	srv := httptest.NewServer(buildHTTPHandler(pool, tokenRepo, syncSvc, cfg, logger))
+	srv := httptest.NewServer(buildHTTPHandler(pool, tokenRepo, syncSvc, readSvc, cfg, logger))
 	defer srv.Close()
 
 	postSync := func(siteDomain string, cookies []model.CookieInput) model.SyncCookiesResponse {
@@ -474,5 +573,240 @@ func TestHTTPMultiDomainSequentialCookieBatchesIntegration(t *testing.T) {
 		if got[i] != want[i] {
 			t.Fatalf("row[%d] = %+v, want %+v", i, got[i], want[i])
 		}
+	}
+}
+
+func TestHTTPReadCookiesForScraperIntegration(t *testing.T) {
+	cfgPath := "../../config.json"
+	if envURL := strings.TrimSpace(os.Getenv("TEST_DATABASE_URL")); envURL == "" {
+		if _, err := os.Stat(cfgPath); err != nil {
+			t.Skip("skipping live PostgreSQL HTTP read test: neither TEST_DATABASE_URL nor server/config.json is present")
+		}
+	}
+
+	var cfg config.Config
+	if envURL := strings.TrimSpace(os.Getenv("TEST_DATABASE_URL")); envURL != "" {
+		cfg = config.Config{
+			DatabaseURL:        envURL,
+			MaxBodyBytes:       2 << 20,
+			CORSAllowedOrigins: "*",
+		}
+	} else {
+		var err error
+		cfg, err = config.Load(cfgPath)
+		if err != nil {
+			t.Skipf("skipping live PostgreSQL HTTP read test: %v", err)
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	pool, err := pgxpool.New(ctx, cfg.DatabaseURL)
+	if err != nil {
+		t.Skipf("skipping live PostgreSQL HTTP read test: %v", err)
+	}
+	defer pool.Close()
+	if err := pool.Ping(ctx); err != nil {
+		t.Skipf("skipping live PostgreSQL HTTP read test: ping failed: %v", err)
+	}
+
+	testUser := "test-scraper-read-" + uuid.NewString()
+	t.Cleanup(func() {
+		cctx, ccancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer ccancel()
+		_, _ = pool.Exec(cctx, `DELETE FROM clients WHERE user_id = $1`, testUser)
+		_, _ = pool.Exec(cctx, `DELETE FROM api_tokens WHERE user_id = $1`, testUser)
+	})
+
+	tokenRepo := repository.NewTokenRepository(pool)
+	syncRepo := repository.NewSyncRepository(pool)
+	syncSvc := service.NewSyncService(syncRepo)
+	readSvc := service.NewCookieReadService(syncRepo)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	writeRaw, writePrefix, writeHash, err := auth.GenerateToken()
+	if err != nil {
+		t.Fatalf("GenerateToken write: %v", err)
+	}
+	if _, err := tokenRepo.CreateToken(ctx, repository.CreateTokenParams{
+		UserID:      testUser,
+		Name:        "chrome-writer",
+		TokenPrefix: writePrefix,
+		TokenHash:   writeHash,
+		Scopes:      []string{model.ScopeCookiesWrite},
+	}); err != nil {
+		t.Fatalf("CreateToken write: %v", err)
+	}
+
+	readScopedRaw, readScopedPrefix, readScopedHash, err := auth.GenerateToken()
+	if err != nil {
+		t.Fatalf("GenerateToken scoped read: %v", err)
+	}
+	readScopedRec, err := tokenRepo.CreateToken(ctx, repository.CreateTokenParams{
+		UserID:       testUser,
+		Name:         "python-scraper-allowed",
+		TokenPrefix:  readScopedPrefix,
+		TokenHash:    readScopedHash,
+		Scopes:       []string{model.ScopeCookiesRead},
+		AllowedSites: []string{"allowed.example.com"},
+	})
+	if err != nil {
+		t.Fatalf("CreateToken scoped read: %v", err)
+	}
+
+	readAllRaw, readAllPrefix, readAllHash, err := auth.GenerateToken()
+	if err != nil {
+		t.Fatalf("GenerateToken all read: %v", err)
+	}
+	if _, err := tokenRepo.CreateToken(ctx, repository.CreateTokenParams{
+		UserID:      testUser,
+		Name:        "python-scraper-all",
+		TokenPrefix: readAllPrefix,
+		TokenHash:   readAllHash,
+		Scopes:      []string{model.ScopeCookiesRead},
+	}); err != nil {
+		t.Fatalf("CreateToken all read: %v", err)
+	}
+
+	srv := httptest.NewServer(buildHTTPHandler(pool, tokenRepo, syncSvc, readSvc, cfg, logger))
+	defer srv.Close()
+
+	// Seed cookies from two clients via POST /api/v1/sync/cookies
+	clientA := uuid.NewString()
+	clientB := uuid.NewString()
+	futureExp := float64(time.Now().Add(24 * time.Hour).Unix())
+	pastExp := float64(time.Now().Add(-1 * time.Hour).Unix())
+
+	postSync := func(cid, cname, site string, cookies []model.CookieInput) {
+		t.Helper()
+		b, _ := json.Marshal(model.SyncCookiesRequest{
+			ClientID:   cid,
+			ClientName: cname,
+			SiteDomain: site,
+			Cookies:    cookies,
+		})
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/v1/sync/cookies", bytes.NewReader(b))
+		req.Header.Set("Authorization", "Bearer "+writeRaw)
+		req.Header.Set("Content-Type", "application/json")
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST /sync: %v", err)
+		}
+		res.Body.Close()
+		if res.StatusCode != http.StatusOK {
+			t.Fatalf("POST /sync status = %d, want 200", res.StatusCode)
+		}
+	}
+
+	postSync(clientA, "Browser-A", "allowed.example.com", []model.CookieInput{
+		{Name: "sid", Value: "a-live", Domain: ".allowed.example.com", Path: "/", ExpirationDate: &futureExp, HTTPOnly: true, Secure: true, SameSite: "lax"},
+		{Name: "api_tok", Value: "a-sub", Domain: "api.allowed.example.com", Path: "/api", Secure: true, SameSite: "strict", HostOnly: true, Session: true},
+		{Name: "expired_sid", Value: "dead", Domain: ".allowed.example.com", Path: "/", ExpirationDate: &pastExp, SameSite: "lax"},
+		{Name: "cf_clearance", Value: "chips-a", Domain: ".allowed.example.com", Path: "/", Secure: true, SameSite: "no_restriction", Session: true, PartitionKey: &model.CookiePartitionKey{TopLevelSite: "https://allowed.example.com"}},
+	})
+	time.Sleep(10 * time.Millisecond)
+	postSync(clientB, "Browser-B", "allowed.example.com", []model.CookieInput{
+		{Name: "sid", Value: "b-live", Domain: ".allowed.example.com", Path: "/", ExpirationDate: &futureExp, HTTPOnly: true, Secure: true, SameSite: "lax"},
+	})
+	postSync(clientA, "Browser-A", "other.example.org", []model.CookieInput{
+		{Name: "secret", Value: "s1", Domain: ".other.example.org", Path: "/", SameSite: "lax", Session: true},
+	})
+
+	doGet := func(path, token string) *http.Response {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodGet, srv.URL+path, nil)
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		return res
+	}
+
+	// 1. Unauthenticated request -> 401
+	res := doGet("/api/v1/cookies?site_domain=allowed.example.com", "")
+	res.Body.Close()
+	if res.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauth status = %d, want 401", res.StatusCode)
+	}
+
+	// 2. Write-only token -> 403 insufficient_scope
+	res = doGet("/api/v1/cookies?site_domain=allowed.example.com", writeRaw)
+	res.Body.Close()
+	if res.StatusCode != http.StatusForbidden {
+		t.Fatalf("write-only token status = %d, want 403", res.StatusCode)
+	}
+
+	// 3. Site-restricted read token querying unauthorized site -> 403 site_forbidden
+	res = doGet("/api/v1/cookies?site_domain=other.example.org", readScopedRaw)
+	res.Body.Close()
+	if res.StatusCode != http.StatusForbidden {
+		t.Fatalf("forbidden site status = %d, want 403", res.StatusCode)
+	}
+
+	// 4. Site-restricted read token querying allowed site -> 200 latest non-empty client (Browser-B)
+	res = doGet("/api/v1/cookies?site_domain=allowed.example.com", readScopedRaw)
+	var latestResp model.GetCookiesResponse
+	_ = json.NewDecoder(res.Body).Decode(&latestResp)
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK || latestResp.ClientID != clientB || latestResp.CookieCount != 1 || latestResp.CookieHeader != "sid=b-live" {
+		t.Fatalf("unexpected latest /cookies response: status=%d body=%+v", res.StatusCode, latestResp)
+	}
+
+	// 5. Specifying client_id=clientA excludes expired cookie by default and preserves partition_key
+	res = doGet("/api/v1/cookies?site_domain=allowed.example.com&client_id="+clientA, readScopedRaw)
+	var clientAResp model.GetCookiesResponse
+	_ = json.NewDecoder(res.Body).Decode(&clientAResp)
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK || clientAResp.ClientID != clientA || clientAResp.CookieCount != 3 {
+		t.Fatalf("unexpected clientA /cookies response: status=%d body=%+v", res.StatusCode, clientAResp)
+	}
+	if clientAResp.CookieHeader != "api_tok=a-sub; cf_clearance=chips-a; sid=a-live" {
+		t.Fatalf("unexpected clientA cookie_header = %q", clientAResp.CookieHeader)
+	}
+
+	// 6. include_expired=true returns all 4 cookies including expired_sid
+	res = doGet("/api/v1/cookies?site_domain=allowed.example.com&client_id="+clientA+"&include_expired=true", readScopedRaw)
+	var allExpResp model.GetCookiesResponse
+	_ = json.NewDecoder(res.Body).Decode(&allExpResp)
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK || allExpResp.CookieCount != 4 || !strings.Contains(allExpResp.CookieHeader, "expired_sid=dead") {
+		t.Fatalf("unexpected include_expired response: status=%d body=%+v", res.StatusCode, allExpResp)
+	}
+
+	// 7. GET /api/v1/cookies/sites respects token allowed_sites filter
+	res = doGet("/api/v1/cookies/sites", readScopedRaw)
+	var scopedSites model.ListSyncedSitesResponse
+	_ = json.NewDecoder(res.Body).Decode(&scopedSites)
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK || len(scopedSites.Sites) != 1 || scopedSites.Sites[0].SiteDomain != "allowed.example.com" {
+		t.Fatalf("unexpected scoped /cookies/sites response: status=%d body=%+v", res.StatusCode, scopedSites)
+	}
+
+	res = doGet("/api/v1/cookies/sites", readAllRaw)
+	var allSites model.ListSyncedSitesResponse
+	_ = json.NewDecoder(res.Body).Decode(&allSites)
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK || len(allSites.Sites) != 2 {
+		t.Fatalf("unexpected unrestricted /cookies/sites response: status=%d body=%+v", res.StatusCode, allSites)
+	}
+
+	// 8. Missing site -> 404
+	res = doGet("/api/v1/cookies?site_domain=never-synced.example.com", readAllRaw)
+	res.Body.Close()
+	if res.StatusCode != http.StatusNotFound {
+		t.Fatalf("unknown site status = %d, want 404", res.StatusCode)
+	}
+
+	// 9. Revoking read token immediately blocks subsequent scraper calls -> 401
+	if _, err := tokenRepo.RevokeToken(ctx, readScopedRec.ID); err != nil {
+		t.Fatalf("RevokeToken: %v", err)
+	}
+	res = doGet("/api/v1/cookies?site_domain=allowed.example.com", readScopedRaw)
+	res.Body.Close()
+	if res.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("revoked read token status = %d, want 401", res.StatusCode)
 	}
 }

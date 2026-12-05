@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -56,11 +57,18 @@ func openTestPool(t *testing.T) *pgxpool.Pool {
 		t.Skipf("skipping PostgreSQL integration test: ping failed: %v", err)
 	}
 
-	// Ensure schema exists before running tests.
-	var hasTable bool
-	if err := pool.QueryRow(ctx, `SELECT to_regclass('public.api_tokens') IS NOT NULL`).Scan(&hasTable); err != nil || !hasTable {
+	// Ensure schema with JSONB migration exists before running tests.
+	var hasJSONB bool
+	if err := pool.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM information_schema.columns
+			WHERE table_schema = 'public'
+			  AND table_name = 'site_sync_states'
+			  AND column_name = 'cookies_json'
+		)
+	`).Scan(&hasJSONB); err != nil || !hasJSONB {
 		pool.Close()
-		t.Skip("skipping PostgreSQL integration test: api_tokens table not initialized")
+		t.Skip("skipping PostgreSQL integration test: site_sync_states.cookies_json column not initialized (apply migrations/002_jsonb_cookies.sql)")
 	}
 
 	t.Cleanup(func() {
@@ -207,7 +215,7 @@ func TestSyncRepositoryLifecycleAndViewsIntegration(t *testing.T) {
 		t.Fatalf("expected status=unchanged, got %q", resp2.Status)
 	}
 
-	// 3. Updated snapshot (removes "stale", updates "sid", adds "pref")
+	// 3. Updated snapshot (removes "stale", updates "sid", adds "pref" + partitioned "cf_clearance")
 	resp3, err := syncSvc.Sync(ctx, authCtx, "Chrome/131", model.SyncCookiesRequest{
 		ClientID:   clientA,
 		ClientName: "Machine-A",
@@ -215,16 +223,17 @@ func TestSyncRepositoryLifecycleAndViewsIntegration(t *testing.T) {
 		Cookies: []model.CookieInput{
 			{Name: "sid", Value: "aaa-2", Domain: ".example.com", Path: "/", ExpirationDate: &futureExp, HTTPOnly: true, Secure: true, SameSite: "lax"},
 			{Name: "pref", Value: "dark", Domain: ".example.com", Path: "/", SameSite: "lax", Session: true},
+			{Name: "cf_clearance", Value: "chips-ok", Domain: ".example.com", Path: "/", SameSite: "no_restriction", Secure: true, Session: true, PartitionKey: &model.CookiePartitionKey{TopLevelSite: "https://example.com"}},
 		},
 	})
 	if err != nil {
 		t.Fatalf("client A update sync: %v", err)
 	}
-	if resp3.Status != "synced" || resp3.CookieCount != 2 {
+	if resp3.Status != "synced" || resp3.CookieCount != 3 {
 		t.Fatalf("unexpected update sync response: %+v", resp3)
 	}
 
-	// Verify views for Client A (should show pref & sid, no stale)
+	// Verify views for Client A (should show cf_clearance, pref & sid, no stale)
 	var headerStr string
 	var count int
 	var activeClient string
@@ -236,7 +245,7 @@ func TestSyncRepositoryLifecycleAndViewsIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("query v_latest_site_cookie_headers: %v", err)
 	}
-	if activeClient != clientA || count != 2 || !strings.Contains(headerStr, "sid=aaa-2") || !strings.Contains(headerStr, "pref=dark") {
+	if activeClient != clientA || count != 3 || !strings.Contains(headerStr, "sid=aaa-2") || !strings.Contains(headerStr, "pref=dark") || !strings.Contains(headerStr, "cf_clearance=chips-ok") {
 		t.Fatalf("unexpected view result: client=%s count=%d header=%q", activeClient, count, headerStr)
 	}
 
@@ -266,13 +275,17 @@ func TestSyncRepositoryLifecycleAndViewsIntegration(t *testing.T) {
 		t.Fatalf("expected Client B snapshot, got client=%s count=%d header=%q", activeClient, count, headerStr)
 	}
 
-	// Verify Client A cookies are still preserved in cookies table
+	// Verify Client A cookies are still preserved in single JSONB row
 	var clientACount int
-	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM cookies WHERE user_id = $1 AND client_id = $2`, testUser, clientA).Scan(&clientACount); err != nil {
-		t.Fatalf("count client A cookies: %v", err)
+	if err := pool.QueryRow(ctx, `
+		SELECT jsonb_array_length(cookies_json)
+		FROM site_sync_states
+		WHERE user_id = $1 AND client_id = $2 AND site_domain = 'example.com'
+	`, testUser, clientA).Scan(&clientACount); err != nil {
+		t.Fatalf("count client A cookies_json: %v", err)
 	}
-	if clientACount != 2 {
-		t.Fatalf("client A cookie count = %d, want 2 (must not be overwritten by client B)", clientACount)
+	if clientACount != 3 {
+		t.Fatalf("client A cookies_json length = %d, want 3 (must not be overwritten by client B)", clientACount)
 	}
 
 	// 5. Client B logs out (empty cookie list) -> view falls back to Client A
@@ -293,8 +306,116 @@ func TestSyncRepositoryLifecycleAndViewsIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("query view fallback: %v", err)
 	}
-	if activeClient != clientA || count != 2 {
-		t.Fatalf("expected fallback to Client A (count=2), got client=%s count=%d", activeClient, count)
+	if activeClient != clientA || count != 3 {
+		t.Fatalf("expected fallback to Client A (count=3), got client=%s count=%d", activeClient, count)
+	}
+}
+
+func TestSyncRepositoryReadCookiesIntegration(t *testing.T) {
+	pool := openTestPool(t)
+	syncRepo := NewSyncRepository(pool)
+	syncSvc := service.NewSyncService(syncRepo)
+	ctx := context.Background()
+
+	testUser := "test-read-" + uuid.NewString()
+	cleanupTestUser(t, pool, testUser)
+
+	clientA := uuid.NewString()
+	clientB := uuid.NewString()
+	authCtx := &model.AuthContext{
+		UserID: testUser,
+		Scopes: []string{model.ScopeCookiesWrite},
+	}
+
+	futureExp := float64(time.Now().Add(24 * time.Hour).Unix())
+
+	// Missing site -> ErrSnapshotNotFound
+	if _, err := syncRepo.GetLatestSiteCookies(ctx, testUser, "missing.example.com", ""); !errors.Is(err, model.ErrSnapshotNotFound) {
+		t.Fatalf("missing site: got %v, want ErrSnapshotNotFound", err)
+	}
+
+	// Client A syncs site 1 (with CHIPS partition_key) and site 2
+	_, err := syncSvc.Sync(ctx, authCtx, "Chrome/131", model.SyncCookiesRequest{
+		ClientID:   clientA,
+		ClientName: "Desktop-A",
+		SiteDomain: "shop.example.com",
+		Cookies: []model.CookieInput{
+			{Name: "sess", Value: "a-sess", Domain: ".shop.example.com", Path: "/", ExpirationDate: &futureExp, HTTPOnly: true, Secure: true, SameSite: "lax"},
+			{Name: "cf_clearance", Value: "a-chips", Domain: ".shop.example.com", Path: "/", Secure: true, SameSite: "no_restriction", Session: true, PartitionKey: &model.CookiePartitionKey{TopLevelSite: "https://shop.example.com"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("client A sync shop: %v", err)
+	}
+	_, err = syncSvc.Sync(ctx, authCtx, "Chrome/131", model.SyncCookiesRequest{
+		ClientID:   clientA,
+		ClientName: "Desktop-A",
+		SiteDomain: "blog.example.org",
+		Cookies: []model.CookieInput{
+			{Name: "reader", Value: "r1", Domain: "blog.example.org", Path: "/", SameSite: "lax", HostOnly: true, Session: true},
+		},
+	})
+	if err != nil {
+		t.Fatalf("client A sync blog: %v", err)
+	}
+
+	// Client B syncs shop.example.com more recently
+	time.Sleep(10 * time.Millisecond)
+	_, err = syncSvc.Sync(ctx, authCtx, "Chrome/131", model.SyncCookiesRequest{
+		ClientID:   clientB,
+		ClientName: "Laptop-B",
+		SiteDomain: "shop.example.com",
+		Cookies: []model.CookieInput{
+			{Name: "sess", Value: "b-sess", Domain: ".shop.example.com", Path: "/", ExpirationDate: &futureExp, SameSite: "lax"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("client B sync shop: %v", err)
+	}
+
+	// Empty clientID chooses latest non-empty client (Client B)
+	latest, err := syncRepo.GetLatestSiteCookies(ctx, testUser, "shop.example.com", "")
+	if err != nil {
+		t.Fatalf("GetLatestSiteCookies default: %v", err)
+	}
+	if latest.ClientID != clientB || latest.ClientName != "Laptop-B" || len(latest.Cookies) != 1 || latest.Cookies[0].Value != "b-sess" {
+		t.Fatalf("unexpected latest snapshot: %+v", latest)
+	}
+
+	// Explicit clientID selects Client A and preserves partition_key
+	byClientA, err := syncRepo.GetLatestSiteCookies(ctx, testUser, "shop.example.com", clientA)
+	if err != nil {
+		t.Fatalf("GetLatestSiteCookies clientA: %v", err)
+	}
+	if byClientA.ClientID != clientA || len(byClientA.Cookies) != 2 || byClientA.Cookies[0].PartitionKey == nil {
+		t.Fatalf("unexpected Client A snapshot: %+v", byClientA)
+	}
+
+	// ListUserSyncedSites returns both sites using latest non-empty client per site
+	sites, err := syncRepo.ListUserSyncedSites(ctx, testUser)
+	if err != nil {
+		t.Fatalf("ListUserSyncedSites: %v", err)
+	}
+	if len(sites) != 2 || sites[0].SiteDomain != "blog.example.org" || sites[1].SiteDomain != "shop.example.com" || sites[1].ClientID != clientB {
+		t.Fatalf("unexpected synced sites list: %+v", sites)
+	}
+
+	// Client B empties cookies -> GetLatestSiteCookies falls back to Client A
+	_, err = syncSvc.Sync(ctx, authCtx, "Chrome/131", model.SyncCookiesRequest{
+		ClientID:   clientB,
+		ClientName: "Laptop-B",
+		SiteDomain: "shop.example.com",
+		Cookies:    []model.CookieInput{},
+	})
+	if err != nil {
+		t.Fatalf("client B empty sync: %v", err)
+	}
+	fallback, err := syncRepo.GetLatestSiteCookies(ctx, testUser, "shop.example.com", "")
+	if err != nil {
+		t.Fatalf("GetLatestSiteCookies fallback: %v", err)
+	}
+	if fallback.ClientID != clientA || len(fallback.Cookies) != 2 {
+		t.Fatalf("expected fallback to Client A, got %+v", fallback)
 	}
 }
 
@@ -399,13 +520,21 @@ func TestMultiDomainSequentialDifferentCookieBatchesIntegration(t *testing.T) {
 		}
 	}
 
-	// Verify 1 client row, 3 site_sync_states rows, and exact latest cookies per domain
+	// Verify 1 client row, 3 site_sync_states rows (one JSONB row per domain), and exact latest cookies per domain
 	var clientCount int
 	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM clients WHERE user_id = $1 AND client_name = $2`, testUser, clientName).Scan(&clientCount); err != nil {
 		t.Fatalf("count clients: %v", err)
 	}
 	if clientCount != 1 {
 		t.Fatalf("clients count = %d, want 1", clientCount)
+	}
+
+	var stateRows int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM site_sync_states WHERE user_id = $1 AND client_id = $2`, testUser, clientID).Scan(&stateRows); err != nil {
+		t.Fatalf("count site_sync_states: %v", err)
+	}
+	if stateRows != 3 {
+		t.Fatalf("site_sync_states row count = %d, want 3 (one per domain)", stateRows)
 	}
 
 	rows, err := pool.Query(ctx, `
@@ -521,22 +650,30 @@ func TestSyncRepositoryConcurrencyIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Verify all 6 clients (5 distinct + 1 racing) have exact, uncorrupted counts.
+	// Verify all 6 clients (5 distinct + 1 racing) each have 1 JSONB row with exact cookie counts.
 	for i, cid := range clientIDs {
 		var cnt int
-		if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM cookies WHERE user_id = $1 AND client_id = $2`, testUser, cid).Scan(&cnt); err != nil {
-			t.Fatalf("count client %d: %v", i, err)
+		if err := pool.QueryRow(ctx, `
+			SELECT jsonb_array_length(cookies_json)
+			FROM site_sync_states
+			WHERE user_id = $1 AND client_id = $2 AND site_domain = 'concurrent.example.com'
+		`, testUser, cid).Scan(&cnt); err != nil {
+			t.Fatalf("count client %d cookies_json: %v", i, err)
 		}
 		if cnt != 2 {
-			t.Fatalf("client %d cookie count = %d, want 2", i, cnt)
+			t.Fatalf("client %d cookies_json length = %d, want 2", i, cnt)
 		}
 	}
 
 	var racingCnt int
-	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM cookies WHERE user_id = $1 AND client_id = $2`, testUser, racingClient).Scan(&racingCnt); err != nil {
-		t.Fatalf("count racing client: %v", err)
+	if err := pool.QueryRow(ctx, `
+		SELECT jsonb_array_length(cookies_json)
+		FROM site_sync_states
+		WHERE user_id = $1 AND client_id = $2 AND site_domain = 'concurrent.example.com'
+	`, testUser, racingClient).Scan(&racingCnt); err != nil {
+		t.Fatalf("count racing client cookies_json: %v", err)
 	}
 	if racingCnt != 1 {
-		t.Fatalf("racing client cookie count = %d, want 1", racingCnt)
+		t.Fatalf("racing client cookies_json length = %d, want 1", racingCnt)
 	}
 }

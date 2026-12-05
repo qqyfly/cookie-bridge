@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -141,19 +142,22 @@ func NormalizeCookies(inputs []model.CookieInput) ([]model.NormalizedCookie, err
 			}
 		}
 
+		pk := normalizePartitionKey(c.PartitionKey)
+
 		nc := model.NormalizedCookie{
-			Name:      c.Name,
-			Value:     c.Value,
-			Domain:    domain,
-			Path:      path,
-			ExpiresAt: expiresAt,
-			HTTPOnly:  c.HTTPOnly,
-			Secure:    c.Secure,
-			SameSite:  sameSite,
-			HostOnly:  c.HostOnly,
-			IsSession: isSession,
+			Name:         c.Name,
+			Value:        c.Value,
+			Domain:       domain,
+			Path:         path,
+			ExpiresAt:    expiresAt,
+			HTTPOnly:     c.HTTPOnly,
+			Secure:       c.Secure,
+			SameSite:     sameSite,
+			HostOnly:     c.HostOnly,
+			IsSession:    isSession,
+			PartitionKey: pk,
 		}
-		key := domain + "\x00" + path + "\x00" + c.Name
+		key := domain + "\x00" + path + "\x00" + c.Name + "\x00" + partitionKeySortString(pk)
 		dedup[key] = nc
 	}
 
@@ -168,7 +172,10 @@ func NormalizeCookies(inputs []model.CookieInput) ([]model.NormalizedCookie, err
 		if out[i].Path != out[j].Path {
 			return out[i].Path < out[j].Path
 		}
-		return out[i].Name < out[j].Name
+		if out[i].Name != out[j].Name {
+			return out[i].Name < out[j].Name
+		}
+		return partitionKeySortString(out[i].PartitionKey) < partitionKeySortString(out[j].PartitionKey)
 	})
 	return out, nil
 }
@@ -176,16 +183,17 @@ func NormalizeCookies(inputs []model.CookieInput) ([]model.NormalizedCookie, err
 // ComputeSnapshotHash calculates a deterministic SHA-256 hex digest over sorted cookies.
 func ComputeSnapshotHash(cookies []model.NormalizedCookie) (string, error) {
 	type hashItem struct {
-		Name        string `json:"n"`
-		Value       string `json:"v"`
-		Domain      string `json:"d"`
-		Path        string `json:"p"`
-		ExpiresUnix *int64 `json:"e,omitempty"`
-		HTTPOnly    bool   `json:"h"`
-		Secure      bool   `json:"s"`
-		SameSite    string `json:"ss"`
-		HostOnly    bool   `json:"ho"`
-		IsSession   bool   `json:"se"`
+		Name         string                    `json:"n"`
+		Value        string                    `json:"v"`
+		Domain       string                    `json:"d"`
+		Path         string                    `json:"p"`
+		ExpiresUnix  *int64                    `json:"e,omitempty"`
+		HTTPOnly     bool                      `json:"h"`
+		Secure       bool                      `json:"s"`
+		SameSite     string                    `json:"ss"`
+		HostOnly     bool                      `json:"ho"`
+		IsSession    bool                      `json:"se"`
+		PartitionKey *model.CookiePartitionKey `json:"pk,omitempty"`
 	}
 
 	items := make([]hashItem, len(cookies))
@@ -196,16 +204,17 @@ func ComputeSnapshotHash(cookies []model.NormalizedCookie) (string, error) {
 			exp = &ms
 		}
 		items[i] = hashItem{
-			Name:        c.Name,
-			Value:       c.Value,
-			Domain:      c.Domain,
-			Path:        c.Path,
-			ExpiresUnix: exp,
-			HTTPOnly:    c.HTTPOnly,
-			Secure:      c.Secure,
-			SameSite:    c.SameSite,
-			HostOnly:    c.HostOnly,
-			IsSession:   c.IsSession,
+			Name:         c.Name,
+			Value:        c.Value,
+			Domain:       c.Domain,
+			Path:         c.Path,
+			ExpiresUnix:  exp,
+			HTTPOnly:     c.HTTPOnly,
+			Secure:       c.Secure,
+			SameSite:     c.SameSite,
+			HostOnly:     c.HostOnly,
+			IsSession:    c.IsSession,
+			PartitionKey: c.PartitionKey,
 		}
 	}
 
@@ -215,6 +224,36 @@ func ComputeSnapshotHash(cookies []model.NormalizedCookie) (string, error) {
 	}
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:]), nil
+}
+
+func normalizePartitionKey(pk *model.CookiePartitionKey) *model.CookiePartitionKey {
+	if pk == nil {
+		return nil
+	}
+	topLevel := strings.ToLower(strings.TrimSpace(pk.TopLevelSite))
+	if topLevel == "" && pk.HasCrossSiteAncestor == nil {
+		return nil
+	}
+	var cross *bool
+	if pk.HasCrossSiteAncestor != nil {
+		v := *pk.HasCrossSiteAncestor
+		cross = &v
+	}
+	return &model.CookiePartitionKey{
+		TopLevelSite:         topLevel,
+		HasCrossSiteAncestor: cross,
+	}
+}
+
+func partitionKeySortString(pk *model.CookiePartitionKey) string {
+	if pk == nil {
+		return ""
+	}
+	cross := ""
+	if pk.HasCrossSiteAncestor != nil {
+		cross = strconv.FormatBool(*pk.HasCrossSiteAncestor)
+	}
+	return pk.TopLevelSite + "|" + cross
 }
 
 func normalizeSameSite(raw string) (string, error) {

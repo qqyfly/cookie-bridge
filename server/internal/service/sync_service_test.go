@@ -36,8 +36,11 @@ func TestNormalizeCookiesAndDeterministicHash(t *testing.T) {
 		{Name: "a", Value: "1", Domain: "example.com", Path: "/", SameSite: "lax", Session: true},
 		// Duplicate identity should keep the latest entry
 		{Name: "a", Value: "1-new", Domain: "example.com", Path: "/", SameSite: "lax", Session: true},
+		// Partitioned cookie with same (domain, path, name) should coexist separately
+		{Name: "a", Value: "1-part", Domain: "example.com", Path: "/", SameSite: "no_restriction", Secure: true, Session: true, PartitionKey: &model.CookiePartitionKey{TopLevelSite: "HTTPS://Example.COM"}},
 	}
 	inB := []model.CookieInput{
+		{Name: "a", Value: "1-part", Domain: "example.com", Path: "/", SameSite: "no_restriction", Secure: true, Session: true, PartitionKey: &model.CookiePartitionKey{TopLevelSite: "https://example.com"}},
 		{Name: "a", Value: "1-new", Domain: "example.com", Path: "/", SameSite: "lax", Session: true},
 		{Name: "b", Value: "2", Domain: ".example.com", Path: "/", SameSite: "no_restriction", ExpirationDate: &exp},
 	}
@@ -51,15 +54,18 @@ func TestNormalizeCookiesAndDeterministicHash(t *testing.T) {
 		t.Fatalf("NormalizeCookies B: %v", err)
 	}
 
-	if len(normA) != 2 {
-		t.Fatalf("len(normA) = %d, want 2", len(normA))
+	if len(normA) != 3 {
+		t.Fatalf("len(normA) = %d, want 3", len(normA))
 	}
-	// Sorted by (domain, path, name): ".example.com" < "example.com"
+	// Sorted by (domain, path, name, partition_key): ".example.com" < "example.com"
 	if normA[0].Domain != ".example.com" || normA[0].Path != "/" || normA[0].SameSite != "no_restriction" {
 		t.Fatalf("unexpected normA[0]: %+v", normA[0])
 	}
 	if normA[1].Domain != "example.com" || normA[1].Value != "1-new" || !normA[1].IsSession {
 		t.Fatalf("unexpected normA[1]: %+v", normA[1])
+	}
+	if normA[2].Domain != "example.com" || normA[2].Value != "1-part" || normA[2].PartitionKey == nil || normA[2].PartitionKey.TopLevelSite != "https://example.com" {
+		t.Fatalf("unexpected normA[2]: %+v", normA[2])
 	}
 
 	hashA, err := ComputeSnapshotHash(normA)

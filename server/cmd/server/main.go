@@ -83,8 +83,9 @@ func runServe(ctx context.Context, args []string) error {
 	tokenRepo := repository.NewTokenRepository(pool)
 	syncRepo := repository.NewSyncRepository(pool)
 	syncSvc := service.NewSyncService(syncRepo)
+	readSvc := service.NewCookieReadService(syncRepo)
 
-	rootHandler := buildHTTPHandler(pool, tokenRepo, syncSvc, cfg, logger)
+	rootHandler := buildHTTPHandler(pool, tokenRepo, syncSvc, readSvc, cfg, logger)
 
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
@@ -123,6 +124,7 @@ func buildHTTPHandler(
 	db handler.DBPinger,
 	tokenStore auth.TokenStore,
 	syncer handler.CookieSyncer,
+	reader handler.CookieReader,
 	cfg config.Config,
 	logger *slog.Logger,
 ) http.Handler {
@@ -136,6 +138,16 @@ func buildHTTPHandler(
 	mux.Handle("POST /api/v1/sync/cookies",
 		authMW(auth.RequireScope(model.ScopeCookiesWrite)(
 			handler.NewSyncHandler(syncer, cfg.MaxBodyBytes, logger),
+		)),
+	)
+	mux.Handle("GET /api/v1/cookies",
+		authMW(auth.RequireScope(model.ScopeCookiesRead)(
+			handler.NewGetCookiesHandler(reader, logger),
+		)),
+	)
+	mux.Handle("GET /api/v1/cookies/sites",
+		authMW(auth.RequireScope(model.ScopeCookiesRead)(
+			handler.NewListSitesHandler(reader, logger),
 		)),
 	)
 
