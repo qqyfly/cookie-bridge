@@ -84,24 +84,7 @@ func runServe(ctx context.Context, args []string) error {
 	syncRepo := repository.NewSyncRepository(pool)
 	syncSvc := service.NewSyncService(syncRepo)
 
-	mux := http.NewServeMux()
-	mux.Handle("GET /healthz", handler.NewHealthHandler(pool, logger))
-
-	authMW := auth.Authenticate(tokenRepo, logger)
-	mux.Handle("GET /api/v1/auth/verify",
-		authMW(handler.NewVerifyHandler()),
-	)
-	mux.Handle("POST /api/v1/sync/cookies",
-		authMW(auth.RequireScope(model.ScopeCookiesWrite)(
-			handler.NewSyncHandler(syncSvc, cfg.MaxBodyBytes, logger),
-		)),
-	)
-
-	rootHandler := handler.RecoverPanic(logger)(
-		handler.AccessLog(logger)(
-			handler.CORS(cfg.CORSAllowedOrigins)(mux),
-		),
-	)
+	rootHandler := buildHTTPHandler(pool, tokenRepo, syncSvc, cfg, logger)
 
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
@@ -134,6 +117,33 @@ func runServe(ctx context.Context, args []string) error {
 		logger.Info("server stopped cleanly")
 		return nil
 	}
+}
+
+func buildHTTPHandler(
+	db handler.DBPinger,
+	tokenStore auth.TokenStore,
+	syncer handler.CookieSyncer,
+	cfg config.Config,
+	logger *slog.Logger,
+) http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("GET /healthz", handler.NewHealthHandler(db, logger))
+
+	authMW := auth.Authenticate(tokenStore, logger)
+	mux.Handle("GET /api/v1/auth/verify",
+		authMW(handler.NewVerifyHandler()),
+	)
+	mux.Handle("POST /api/v1/sync/cookies",
+		authMW(auth.RequireScope(model.ScopeCookiesWrite)(
+			handler.NewSyncHandler(syncer, cfg.MaxBodyBytes, logger),
+		)),
+	)
+
+	return handler.RecoverPanic(logger)(
+		handler.AccessLog(logger)(
+			handler.CORS(cfg.CORSAllowedOrigins)(mux),
+		),
+	)
 }
 
 func newLogger(level string) *slog.Logger {

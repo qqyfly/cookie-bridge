@@ -2,11 +2,13 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -14,8 +16,12 @@ import (
 )
 
 type stubTokenStore struct {
-	rec *model.TokenRecord
-	err error
+	rec         *model.TokenRecord
+	err         error
+	touchErr    error
+	mu          sync.Mutex
+	touchedIDs  []string
+	touchedDone chan struct{}
 }
 
 func (s *stubTokenStore) FindByHash(_ context.Context, tokenHash string) (*model.TokenRecord, error) {
@@ -28,8 +34,18 @@ func (s *stubTokenStore) FindByHash(_ context.Context, tokenHash string) (*model
 	return nil, ErrTokenNotFound
 }
 
-func (s *stubTokenStore) TouchLastUsed(_ context.Context, _ string) error {
-	return nil
+func (s *stubTokenStore) TouchLastUsed(_ context.Context, tokenID string) error {
+	s.mu.Lock()
+	s.touchedIDs = append(s.touchedIDs, tokenID)
+	ch := s.touchedDone
+	s.mu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+	return s.touchErr
 }
 
 func TestGenerateTokenAndHash(t *testing.T) {
@@ -71,6 +87,7 @@ func TestExtractBearerToken(t *testing.T) {
 		{"Basic abc", "", false},
 		{"Bearer ", "", false},
 		{"Bearer two parts", "", false},
+		{"Bearer\ttab", "", false},
 	}
 
 	for _, tc := range cases {
@@ -89,6 +106,7 @@ func TestAuthenticateAndRequireScope(t *testing.T) {
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	store := &stubTokenStore{
+		touchedDone: make(chan struct{}, 4),
 		rec: &model.TokenRecord{
 			ID:        "tok-1",
 			UserID:    "pierre",
@@ -110,7 +128,7 @@ func TestAuthenticateAndRequireScope(t *testing.T) {
 		),
 	)
 
-	// Valid request
+	// 1. Valid request
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/sync/cookies", nil)
 	req.Header.Set("Authorization", "Bearer "+raw)
 	rr := httptest.NewRecorder()
@@ -118,8 +136,21 @@ func TestAuthenticateAndRequireScope(t *testing.T) {
 	if rr.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", rr.Code)
 	}
+	select {
+	case <-store.touchedDone:
+	case <-time.After(time.Second):
+		t.Fatal("expected TouchLastUsed to be called asynchronously")
+	}
 
-	// Wrong token
+	// 2. Missing Authorization header
+	reqNoAuth := httptest.NewRequest(http.MethodPost, "/api/v1/sync/cookies", nil)
+	rrNoAuth := httptest.NewRecorder()
+	protected.ServeHTTP(rrNoAuth, reqNoAuth)
+	if rrNoAuth.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", rrNoAuth.Code)
+	}
+
+	// 3. Wrong token
 	reqBad := httptest.NewRequest(http.MethodPost, "/api/v1/sync/cookies", nil)
 	reqBad.Header.Set("Authorization", "Bearer cb_live_wrong")
 	rrBad := httptest.NewRecorder()
@@ -128,7 +159,7 @@ func TestAuthenticateAndRequireScope(t *testing.T) {
 		t.Fatalf("status = %d, want 401", rrBad.Code)
 	}
 
-	// Revoked token
+	// 4. Revoked token
 	now := time.Now()
 	store.rec.RevokedAt = &now
 	rrRevoked := httptest.NewRecorder()
@@ -137,8 +168,27 @@ func TestAuthenticateAndRequireScope(t *testing.T) {
 		t.Fatalf("status = %d, want 401 for revoked token", rrRevoked.Code)
 	}
 
-	// Insufficient scope
+	// 5. Expired token
 	store.rec.RevokedAt = nil
+	past := time.Now().Add(-time.Minute)
+	store.rec.ExpiresAt = &past
+	rrExpired := httptest.NewRecorder()
+	protected.ServeHTTP(rrExpired, req)
+	if rrExpired.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401 for expired token", rrExpired.Code)
+	}
+
+	// 6. Store failure -> 500
+	store.rec.ExpiresAt = nil
+	store.err = errors.New("db unreachable")
+	rrErr := httptest.NewRecorder()
+	protected.ServeHTTP(rrErr, req)
+	if rrErr.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500 on store error", rrErr.Code)
+	}
+	store.err = nil
+
+	// 7. Insufficient scope -> 403
 	readOnlyHandler := Authenticate(store, logger)(
 		RequireScope(model.ScopeCookiesRead)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusOK)
@@ -148,5 +198,15 @@ func TestAuthenticateAndRequireScope(t *testing.T) {
 	readOnlyHandler.ServeHTTP(rrScope, req)
 	if rrScope.Code != http.StatusForbidden {
 		t.Fatalf("status = %d, want 403 for insufficient scope", rrScope.Code)
+	}
+
+	// 8. RequireScope without AuthContext -> 401
+	bareScopeHandler := RequireScope(model.ScopeCookiesRead)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	rrBare := httptest.NewRecorder()
+	bareScopeHandler.ServeHTTP(rrBare, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rrBare.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401 without AuthContext", rrBare.Code)
 	}
 }

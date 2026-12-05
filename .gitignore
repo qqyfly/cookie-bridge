@@ -26,6 +26,8 @@ build/
 
 # Extension build artifacts
 extension/dist/
+extension/dist_chrome/
 extension/node_modules/
 
+# Workspace helper directories
 skills/
