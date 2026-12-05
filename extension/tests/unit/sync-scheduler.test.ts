@@ -101,10 +101,13 @@ describe('sync scheduler module', () => {
     vi.restoreAllMocks();
   });
 
-  it('matches cookie domains against authorized site origins', () => {
+  it('matches cookie domains across whole site and subdomains', () => {
     expect(matchesSiteDomain('.example.com', 'https://example.com')).toBe(true);
     expect(matchesSiteDomain('.example.com', 'https://app.example.com')).toBe(true);
-    expect(matchesSiteDomain('app.example.com', 'https://example.com')).toBe(false);
+    expect(matchesSiteDomain('app.example.com', 'https://example.com')).toBe(true);
+    expect(matchesSiteDomain('api.example.com', 'https://www.example.com')).toBe(true);
+    expect(matchesSiteDomain('shop.example.co.uk', 'https://www.example.co.uk')).toBe(true);
+    expect(matchesSiteDomain('evil-example.com', 'https://www.example.com')).toBe(false);
     expect(matchesSiteDomain('.other.com', 'https://example.com')).toBe(false);
   });
 

@@ -5,7 +5,11 @@ import {
   loadSyncSettings,
   serverOriginPermissionPattern,
 } from '../settings/sync-settings';
-import { siteOriginPermissionPattern, type Site } from '../sites/site';
+import {
+  allPermissionPatternsForSite,
+  getRegistrableDomain,
+  type Site,
+} from '../sites/site';
 import { loadSites, updateSiteSyncState } from '../sites/site-store';
 import { extractSiteDomain, syncSiteCookies } from './client';
 
@@ -32,20 +36,22 @@ const inFlightByOrigin = new Map<string, Promise<SiteSyncOutcome>>();
 let debounceTimer: ReturnType<typeof setTimeout> | undefined;
 
 /**
- * Reports whether a cookie's domain attribute can belong to the target site origin.
+ * Reports whether a cookie's domain attribute belongs to the site's registrable
+ * domain or any of its subdomains (matching the "*://*.example.com/*" permission).
  */
 export function matchesSiteDomain(cookieDomain: string, siteOriginOrHost: string): boolean {
   const normalizedCookie = cookieDomain.trim().replace(/^\.+|\.+$/g, '').toLowerCase();
   if (!normalizedCookie) return false;
 
-  let siteHost: string;
+  let baseDomain: string;
   try {
-    siteHost = extractSiteDomain(siteOriginOrHost);
+    baseDomain = getRegistrableDomain(extractSiteDomain(siteOriginOrHost));
   } catch {
     return false;
   }
 
-  return siteHost === normalizedCookie || siteHost.endsWith(`.${normalizedCookie}`);
+  if (!baseDomain) return false;
+  return normalizedCookie === baseDomain || normalizedCookie.endsWith(`.${baseDomain}`);
 }
 
 export async function configurePeriodicAlarm(intervalMinutes?: number): Promise<void> {
@@ -220,9 +226,13 @@ async function syncSingleSite(
 ): Promise<SiteSyncOutcome> {
   try {
     if (chrome?.permissions?.contains) {
-      const granted = await chrome.permissions.contains({
-        origins: [siteOriginPermissionPattern(site.origin)],
-      });
+      let granted = false;
+      for (const pattern of allPermissionPatternsForSite(site.origin)) {
+        if (await chrome.permissions.contains({ origins: [pattern] })) {
+          granted = true;
+          break;
+        }
+      }
       if (!granted) {
         const msg = 'Site host permission not granted';
         await updateSiteSyncState(site.origin, {

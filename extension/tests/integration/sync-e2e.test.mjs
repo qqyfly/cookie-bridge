@@ -52,6 +52,30 @@ async function waitForHealth(baseUrl, timeoutMs = 8000) {
   throw new Error(`Timed out waiting for ${baseUrl}/healthz`);
 }
 
+function cookieMatchesGetAll(cookie, details) {
+  // Chrome omits partitioned cookies unless partitionKey is explicitly provided
+  if (cookie.partitionKey && details.partitionKey === undefined) {
+    return false;
+  }
+
+  const cookieHost = cookie.domain.replace(/^\.+/, '').toLowerCase();
+  if (details.domain) {
+    const targetDomain = details.domain.replace(/^\.+/, '').toLowerCase();
+    return cookieHost === targetDomain || cookieHost.endsWith(`.${targetDomain}`);
+  }
+  if (details.url) {
+    const u = new URL(details.url);
+    const reqHost = u.hostname.toLowerCase();
+    const reqPath = u.pathname || '/';
+    const domainMatches = cookie.hostOnly
+      ? cookieHost === reqHost
+      : reqHost === cookieHost || reqHost.endsWith(`.${cookieHost}`);
+    const pathMatches = reqPath.startsWith(cookie.path || '/');
+    return domainMatches && pathMatches;
+  }
+  return false;
+}
+
 describe.skipIf(!hasLiveEnv)('Extension <-> Go Server <-> PostgreSQL E2E Integration', () => {
   let tmpDir;
   let tmpConfigPath;
@@ -203,9 +227,10 @@ describe.skipIf(!hasLiveEnv)('Extension <-> Go Server <-> PostgreSQL E2E Integra
         }),
       },
       cookies: {
-        getAll: vi.fn().mockImplementation(({ url }) =>
-          Promise.resolve(cookiesByDomain[url] ?? []),
-        ),
+        getAll: vi.fn().mockImplementation((details) => {
+          const allCookies = Object.values(cookiesByDomain).flat();
+          return Promise.resolve(allCookies.filter((cookie) => cookieMatchesGetAll(cookie, details)));
+        }),
       },
       storage: {
         local: {
@@ -381,6 +406,7 @@ describe.skipIf(!hasLiveEnv)('Extension <-> Go Server <-> PostgreSQL E2E Integra
 
     const afterRemove = await removeSiteAndPermission('https://blocked.example');
     expect(afterRemove.map((s) => s.origin)).toEqual(['https://example.com']);
+    expect(removedPermissionOrigins).toContain('*://*.blocked.example/*');
     expect(removedPermissionOrigins).toContain('https://blocked.example/*');
   });
 
@@ -398,8 +424,7 @@ describe.skipIf(!hasLiveEnv)('Extension <-> Go Server <-> PostgreSQL E2E Integra
     expect(syncAfterRevoke.outcomes[0].error).toContain('HTTP 401');
   });
 
-  it('8. syncs multiple domains sequentially with different cookie batches under same user_id and client_name', async () => {
-    // Reuse the same testUser and same clientName ('E2E-Browser-A') with a multi-domain token
+  it('8. syncs multiple domains (including non-root path, subdomain, and partitioned cookies) under same user_id and client_name', async () => {
     await saveSyncSettings({
       serverUrl,
       apiToken: wildcardRawToken,
@@ -407,11 +432,13 @@ describe.skipIf(!hasLiveEnv)('Extension <-> Go Server <-> PostgreSQL E2E Integra
       syncIntervalMinutes: 15,
     });
 
-    cookiesByDomain['https://shop.example.com'] = [
+    // Site A added on https://www.alpha-e2e.com -> server site_domain resolves to alpha-e2e.com,
+    // and reads www/root cookies + /api path cookies + sibling subdomain (api.alpha-e2e.com) + Partitioned cookies.
+    cookiesByDomain['https://www.alpha-e2e.com'] = [
       {
         name: 'cart_id',
         value: 'cart-v1',
-        domain: '.shop.example.com',
+        domain: '.alpha-e2e.com',
         path: '/',
         httpOnly: true,
         secure: true,
@@ -421,23 +448,36 @@ describe.skipIf(!hasLiveEnv)('Extension <-> Go Server <-> PostgreSQL E2E Integra
         storeId: '0',
       },
       {
-        name: 'currency',
-        value: 'USD',
-        domain: '.shop.example.com',
-        path: '/',
-        httpOnly: false,
+        name: 'api_tok',
+        value: 'api-path-v1',
+        domain: 'api.alpha-e2e.com',
+        path: '/api',
+        httpOnly: true,
         secure: true,
         sameSite: 'lax',
-        hostOnly: false,
+        hostOnly: true,
         session: true,
         storeId: '0',
       },
+      {
+        name: 'cf_clearance',
+        value: 'chips-v1',
+        domain: '.alpha-e2e.com',
+        path: '/',
+        httpOnly: true,
+        secure: true,
+        sameSite: 'no_restriction',
+        hostOnly: false,
+        session: true,
+        storeId: '0',
+        partitionKey: { topLevelSite: 'https://alpha-e2e.com' },
+      },
     ];
-    cookiesByDomain['https://api.example.org'] = [
+    cookiesByDomain['https://api.beta-e2e.org'] = [
       {
         name: 'api_sess',
         value: 'api-v1',
-        domain: 'api.example.org',
+        domain: 'api.beta-e2e.org',
         path: '/',
         httpOnly: true,
         secure: true,
@@ -447,11 +487,11 @@ describe.skipIf(!hasLiveEnv)('Extension <-> Go Server <-> PostgreSQL E2E Integra
         storeId: '0',
       },
     ];
-    cookiesByDomain['https://auth.example.net'] = [
+    cookiesByDomain['https://auth.gamma-e2e.net'] = [
       {
         name: 'sso',
         value: 'sso-v1',
-        domain: '.auth.example.net',
+        domain: '.gamma-e2e.net',
         path: '/',
         httpOnly: true,
         secure: true,
@@ -462,27 +502,27 @@ describe.skipIf(!hasLiveEnv)('Extension <-> Go Server <-> PostgreSQL E2E Integra
       },
     ];
 
-    // saveSites sorts by addedAt DESC: auth (3002), api (3001), shop (3000)
+    // saveSites sorts by addedAt DESC: auth (3002), api (3001), www.alpha (3000)
     await saveSites([
-      createSite('https://shop.example.com', 3000),
-      createSite('https://api.example.org', 3001),
-      createSite('https://auth.example.net', 3002),
+      createSite('https://www.alpha-e2e.com', 3000),
+      createSite('https://api.beta-e2e.org', 3001),
+      createSite('https://auth.gamma-e2e.net', 3002),
     ]);
 
     // Wave 1: initial sequential sync across 3 domains
     const wave1 = await syncEnabledSites();
     expect(wave1.outcomes).toEqual([
-      { origin: 'https://auth.example.net', status: 'synced', cookieCount: 1 },
-      { origin: 'https://api.example.org', status: 'synced', cookieCount: 1 },
-      { origin: 'https://shop.example.com', status: 'synced', cookieCount: 2 },
+      { origin: 'https://auth.gamma-e2e.net', status: 'synced', cookieCount: 1 },
+      { origin: 'https://api.beta-e2e.org', status: 'synced', cookieCount: 1 },
+      { origin: 'https://www.alpha-e2e.com', status: 'synced', cookieCount: 3 },
     ]);
 
-    // Wave 2: mutate cookies on shop & auth with different sets; leave api unchanged
-    cookiesByDomain['https://shop.example.com'] = [
+    // Wave 2: mutate cookies on alpha & gamma with different sets; leave beta unchanged
+    cookiesByDomain['https://www.alpha-e2e.com'] = [
       {
         name: 'cart_id',
         value: 'cart-v2',
-        domain: '.shop.example.com',
+        domain: '.alpha-e2e.com',
         path: '/',
         httpOnly: true,
         secure: true,
@@ -492,23 +532,23 @@ describe.skipIf(!hasLiveEnv)('Extension <-> Go Server <-> PostgreSQL E2E Integra
         storeId: '0',
       },
       {
-        name: 'promo',
-        value: 'SAVE20',
-        domain: '.shop.example.com',
-        path: '/',
-        httpOnly: false,
+        name: 'api_tok',
+        value: 'api-path-v2',
+        domain: 'api.alpha-e2e.com',
+        path: '/api',
+        httpOnly: true,
         secure: true,
         sameSite: 'lax',
-        hostOnly: false,
+        hostOnly: true,
         session: true,
         storeId: '0',
       },
     ];
-    cookiesByDomain['https://auth.example.net'] = [
+    cookiesByDomain['https://auth.gamma-e2e.net'] = [
       {
         name: 'sso',
         value: 'sso-v2',
-        domain: '.auth.example.net',
+        domain: '.gamma-e2e.net',
         path: '/',
         httpOnly: true,
         secure: true,
@@ -520,7 +560,7 @@ describe.skipIf(!hasLiveEnv)('Extension <-> Go Server <-> PostgreSQL E2E Integra
       {
         name: 'mfa_verified',
         value: 'true',
-        domain: '.auth.example.net',
+        domain: '.gamma-e2e.net',
         path: '/',
         httpOnly: true,
         secure: true,
@@ -533,52 +573,78 @@ describe.skipIf(!hasLiveEnv)('Extension <-> Go Server <-> PostgreSQL E2E Integra
 
     const wave2 = await syncEnabledSites();
     expect(wave2.outcomes).toEqual([
-      { origin: 'https://auth.example.net', status: 'synced', cookieCount: 2 },
-      { origin: 'https://api.example.org', status: 'unchanged', cookieCount: 1 },
-      { origin: 'https://shop.example.com', status: 'synced', cookieCount: 2 },
+      { origin: 'https://auth.gamma-e2e.net', status: 'synced', cookieCount: 2 },
+      { origin: 'https://api.beta-e2e.org', status: 'unchanged', cookieCount: 1 },
+      { origin: 'https://www.alpha-e2e.com', status: 'synced', cookieCount: 2 },
     ]);
 
-    // Wave 3: mutate api only, shop & auth remain unchanged
-    cookiesByDomain['https://api.example.org'] = [
-      {
-        name: 'api_sess',
-        value: 'api-v2',
-        domain: 'api.example.org',
-        path: '/',
-        httpOnly: true,
-        secure: true,
-        sameSite: 'strict',
-        hostOnly: true,
-        session: true,
-        storeId: '0',
-      },
-      {
-        name: 'csrf',
-        value: 'token-99',
-        domain: 'api.example.org',
-        path: '/',
-        httpOnly: false,
-        secure: true,
-        sameSite: 'strict',
-        hostOnly: true,
-        session: true,
-        storeId: '0',
-      },
-    ];
+    // Wave 3: trigger debounced onChanged for sibling subdomain cookie api.alpha-e2e.com
+    const changedCookie = {
+      name: 'promo',
+      value: 'SAVE20',
+      domain: 'api.alpha-e2e.com',
+      path: '/v2',
+      httpOnly: false,
+      secure: true,
+      sameSite: 'lax',
+      hostOnly: true,
+      session: true,
+      storeId: '0',
+    };
+    cookiesByDomain['https://www.alpha-e2e.com'].push(changedCookie);
+    const matched = await handleCookieChanged({
+      removed: false,
+      cause: 'explicit',
+      cookie: changedCookie,
+    }, 60_000);
+    expect(matched).toEqual(['https://www.alpha-e2e.com']);
 
-    const wave3 = await syncEnabledSites();
-    expect(wave3.outcomes).toEqual([
-      { origin: 'https://auth.example.net', status: 'unchanged', cookieCount: 2 },
-      { origin: 'https://api.example.org', status: 'synced', cookieCount: 2 },
-      { origin: 'https://shop.example.com', status: 'unchanged', cookieCount: 2 },
+    const flushed = await flushDirtySites();
+    expect(flushed.outcomes).toEqual([
+      { origin: 'https://www.alpha-e2e.com', status: 'synced', cookieCount: 3 },
     ]);
 
-    // Verify PostgreSQL view rows directly via psql in podman when available
+    // Verify PostgreSQL single-row JSONB snapshots and read views directly via psql in podman when available
     const cfg = JSON.parse(fs.readFileSync(tmpConfigPath, 'utf8'));
     const pwd = cfg?.database?.password ?? '';
     const dbUser = cfg?.database?.user ?? 'cookie_bridge';
     const dbName = cfg?.database?.dbname ?? 'cookie_bridge';
     if (pwd) {
+      const stateRows = execFileSync(
+        'podman',
+        [
+          'exec',
+          '-i',
+          '-e',
+          `PGPASSWORD=${pwd}`,
+          'postgres-svr',
+          'psql',
+          '-h',
+          '127.0.0.1',
+          '-p',
+          '5432',
+          '-U',
+          dbUser,
+          '-d',
+          dbName,
+          '-At',
+          '-F',
+          '|',
+          '-c',
+          `SELECT site_domain, cookie_count, jsonb_array_length(cookies_json) FROM site_sync_states WHERE user_id = '${testUser}' AND site_domain IN ('alpha-e2e.com', 'beta-e2e.org', 'gamma-e2e.net') ORDER BY site_domain ASC;`,
+        ],
+        { encoding: 'utf8' },
+      )
+        .trim()
+        .split('\n')
+        .filter(Boolean);
+
+      expect(stateRows).toEqual([
+        'alpha-e2e.com|3|3',
+        'beta-e2e.org|1|1',
+        'gamma-e2e.net|2|2',
+      ]);
+
       const dbRows = execFileSync(
         'podman',
         [
@@ -600,7 +666,7 @@ describe.skipIf(!hasLiveEnv)('Extension <-> Go Server <-> PostgreSQL E2E Integra
           '-F',
           '|',
           '-c',
-          `SELECT site_domain, client_name, cookie_count, cookie_header FROM v_latest_site_cookie_headers WHERE user_id = '${testUser}' AND site_domain IN ('api.example.org', 'auth.example.net', 'shop.example.com') ORDER BY site_domain ASC;`,
+          `SELECT site_domain, client_name, cookie_count, cookie_header FROM v_latest_site_cookie_headers WHERE user_id = '${testUser}' AND site_domain IN ('alpha-e2e.com', 'beta-e2e.org', 'gamma-e2e.net') ORDER BY site_domain ASC;`,
         ],
         { encoding: 'utf8' },
       )
@@ -609,9 +675,9 @@ describe.skipIf(!hasLiveEnv)('Extension <-> Go Server <-> PostgreSQL E2E Integra
         .filter(Boolean);
 
       expect(dbRows).toEqual([
-        'api.example.org|E2E-Browser-A|2|api_sess=api-v2; csrf=token-99',
-        'auth.example.net|E2E-Browser-A|2|mfa_verified=true; sso=sso-v2',
-        'shop.example.com|E2E-Browser-A|2|cart_id=cart-v2; promo=SAVE20',
+        'alpha-e2e.com|E2E-Browser-A|3|api_tok=api-path-v2; promo=SAVE20; cart_id=cart-v2',
+        'beta-e2e.org|E2E-Browser-A|1|api_sess=api-v1',
+        'gamma-e2e.net|E2E-Browser-A|2|mfa_verified=true; sso=sso-v2',
       ]);
     }
   });

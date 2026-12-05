@@ -65,7 +65,7 @@ describe('site-store module', () => {
     ]);
   });
 
-  it('removeSiteAndPermission removes both stored site and Chrome host permission', async () => {
+  it('removeSiteAndPermission removes stored site and revokes wildcard + legacy host permissions', async () => {
     storageData['cookiesync.sites'] = [
       createSite('https://keep.example', 100),
       createSite('https://remove.example', 200),
@@ -74,7 +74,20 @@ describe('site-store module', () => {
     const updated = await removeSiteAndPermission('https://remove.example');
     expect(updated.map((s) => s.origin)).toEqual(['https://keep.example']);
     expect(removePermissionMock).toHaveBeenCalledWith({
-      origins: ['https://remove.example/*'],
+      origins: ['*://*.remove.example/*', 'https://remove.example/*'],
+    });
+  });
+
+  it('removeSiteAndPermission keeps shared wildcard permission when another subdomain remains', async () => {
+    storageData['cookiesync.sites'] = [
+      createSite('https://www.example.com', 100),
+      createSite('https://app.example.com', 200),
+    ];
+
+    const updated = await removeSiteAndPermission('https://app.example.com');
+    expect(updated.map((s) => s.origin)).toEqual(['https://www.example.com']);
+    expect(removePermissionMock).toHaveBeenCalledWith({
+      origins: ['https://app.example.com/*'],
     });
   });
 

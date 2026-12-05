@@ -3,6 +3,7 @@ import {
   buildSyncCookiesRequest,
   extractSiteDomain,
   mapChromeCookieToPayload,
+  resolveSiteDomain,
   syncSiteCookies,
   verifyConnection,
 } from '../../src/sync/client';
@@ -22,13 +23,18 @@ describe('sync client module', () => {
     storeId: '0',
   };
 
-  it('extracts normalized site_domain without scheme or port', () => {
+  it('extracts normalized hostname and resolves registrable server site_domain', () => {
     expect(extractSiteDomain('https://Example.COM/')).toBe('example.com');
     expect(extractSiteDomain('http://localhost:3000')).toBe('localhost');
     expect(extractSiteDomain(' .Sub.Example.ORG. ')).toBe('sub.example.org');
+
+    expect(resolveSiteDomain('https://www.example.com')).toBe('example.com');
+    expect(resolveSiteDomain('https://api.app.example.com')).toBe('example.com');
+    expect(resolveSiteDomain('https://shop.example.co.uk')).toBe('example.co.uk');
+    expect(resolveSiteDomain('http://localhost:3000')).toBe('localhost');
   });
 
-  it('maps Chrome cookie fields to Go snake_case CookieInput', () => {
+  it('maps Chrome cookie fields (including partitionKey) to Go snake_case CookieInput', () => {
     expect(mapChromeCookieToPayload(sampleCookie)).toEqual({
       name: 'sid',
       value: 'secret-val',
@@ -42,10 +48,22 @@ describe('sync client module', () => {
       session: false,
     });
 
+    const partitionedPayload = mapChromeCookieToPayload({
+      ...sampleCookie,
+      partitionKey: {
+        topLevelSite: 'https://example.com',
+        hasCrossSiteAncestor: false,
+      },
+    });
+    expect(partitionedPayload.partition_key).toEqual({
+      top_level_site: 'https://example.com',
+      has_cross_site_ancestor: false,
+    });
+
     const req = buildSyncCookiesRequest({
       clientId: '550e8400-e29b-41d4-a716-446655440000',
       clientName: 'MacBook-Chrome',
-      siteOrigin: 'https://example.com',
+      siteOrigin: 'https://www.example.com',
       cookies: [sampleCookie],
       syncedAt: new Date('2026-12-05T04:00:00.000Z'),
     });

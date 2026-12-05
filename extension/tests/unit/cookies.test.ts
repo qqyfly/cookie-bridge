@@ -63,20 +63,78 @@ describe('cookie reader module', () => {
     consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
   });
 
-  it('readSiteCookies queries chrome.cookies.getAll without logging raw cookie values', async () => {
-    const cookies = await readSiteCookies('https://site-a.example');
+  it('readSiteCookies queries candidate domains + partitionKey and deduplicates without logging raw values', async () => {
+    const apiPathCookie: chrome.cookies.Cookie = {
+      name: 'api_tok',
+      value: 'secret-api-path',
+      domain: 'api.example.com',
+      hostOnly: true,
+      path: '/api',
+      secure: true,
+      httpOnly: true,
+      sameSite: 'lax',
+      session: true,
+      storeId: '0',
+    };
+    const partitionedCookie: chrome.cookies.Cookie = {
+      name: 'cf_clearance',
+      value: 'secret-cf-partition',
+      domain: '.example.com',
+      hostOnly: false,
+      path: '/',
+      secure: true,
+      httpOnly: true,
+      sameSite: 'no_restriction',
+      session: false,
+      storeId: '0',
+      partitionKey: { topLevelSite: 'https://example.com' },
+    };
 
-    expect(getAllMock).toHaveBeenCalledWith({ url: 'https://site-a.example' });
-    expect(cookies).toEqual(fakeCookies);
+    getAllMock.mockImplementation(async (details: chrome.cookies.GetAllDetails) => {
+      if (details.domain === 'app.example.com') {
+        return [fakeCookies[0]];
+      }
+      if (details.domain === 'example.com') {
+        return [fakeCookies[0], fakeCookies[1], apiPathCookie, partitionedCookie];
+      }
+      if (details.url === 'https://app.example.com') {
+        return [fakeCookies[0], fakeCookies[1]];
+      }
+      return [];
+    });
+
+    const cookies = await readSiteCookies('https://app.example.com');
+
+    expect(getAllMock).toHaveBeenCalledWith({ domain: 'app.example.com', partitionKey: {} });
+    expect(getAllMock).toHaveBeenCalledWith({ domain: 'example.com', partitionKey: {} });
+    expect(getAllMock).toHaveBeenCalledWith({ url: 'https://app.example.com', partitionKey: {} });
+    expect(cookies).toEqual([fakeCookies[0], fakeCookies[1], apiPathCookie, partitionedCookie]);
     expect(consoleLogSpy).toHaveBeenCalledWith(
-      '[CookieSync] Read 2 cookie(s) for https://site-a.example',
+      '[CookieSync] Read 4 cookie(s) for https://app.example.com',
     );
     const loggedText = JSON.stringify(consoleLogSpy.mock.calls);
     expect(loggedText).not.toContain('xyz123-secret-cookie-value');
-    expect(loggedText).not.toContain('theme_dark');
+    expect(loggedText).not.toContain('secret-api-path');
+    expect(loggedText).not.toContain('secret-cf-partition');
   });
 
-  it('readSiteCookies catches errors and logs them to console', async () => {
+  it('retries without partitionKey when browser rejects unexpected partitionKey property', async () => {
+    getAllMock.mockImplementation(async (details: chrome.cookies.GetAllDetails) => {
+      if ('partitionKey' in details) {
+        throw new Error("TypeError: Error in invocation of cookies.getAll: Unexpected property: 'partitionKey'.");
+      }
+      return fakeCookies;
+    });
+
+    const cookies = await readSiteCookies('https://legacy-chrome.example');
+
+    expect(getAllMock).toHaveBeenCalledWith({ domain: 'legacy-chrome.example', partitionKey: {} });
+    expect(getAllMock).toHaveBeenCalledWith({ domain: 'legacy-chrome.example' });
+    expect(getAllMock).toHaveBeenCalledWith({ url: 'https://legacy-chrome.example' });
+    expect(cookies).toEqual(fakeCookies);
+  });
+
+  it('readSiteCookies catches non-partitionKey errors and logs them to console', async () => {
     const error = new Error('Permission denied');
     getAllMock.mockRejectedValueOnce(error);
 
@@ -116,9 +174,10 @@ describe('cookie reader module', () => {
 
     const results = await readSiteListCookies(sites);
 
-    expect(getAllMock).toHaveBeenCalledTimes(2);
-    expect(getAllMock).toHaveBeenNthCalledWith(1, { url: 'https://alpha.example' });
-    expect(getAllMock).toHaveBeenNthCalledWith(2, { url: 'https://beta.example' });
+    expect(getAllMock).toHaveBeenCalledWith({ domain: 'alpha.example', partitionKey: {} });
+    expect(getAllMock).toHaveBeenCalledWith({ url: 'https://alpha.example', partitionKey: {} });
+    expect(getAllMock).toHaveBeenCalledWith({ domain: 'beta.example', partitionKey: {} });
+    expect(getAllMock).toHaveBeenCalledWith({ url: 'https://beta.example', partitionKey: {} });
     expect(results).toEqual([
       { origin: 'https://alpha.example', cookies: fakeCookies },
       { origin: 'https://beta.example', cookies: fakeCookies },
@@ -133,18 +192,16 @@ describe('cookie reader module', () => {
     const origins = ['https://foo.example', 'https://bar.example'];
     const results = await readSiteListCookies(origins);
 
-    expect(getAllMock).toHaveBeenCalledTimes(2);
-    expect(getAllMock).toHaveBeenNthCalledWith(1, { url: 'https://foo.example' });
-    expect(getAllMock).toHaveBeenNthCalledWith(2, { url: 'https://bar.example' });
+    expect(getAllMock).toHaveBeenCalledWith({ domain: 'foo.example', partitionKey: {} });
+    expect(getAllMock).toHaveBeenCalledWith({ domain: 'bar.example', partitionKey: {} });
     expect(results).toHaveLength(2);
   });
 
   it('readSiteListCookies loads stored sites when no argument is passed', async () => {
     const results = await readSiteListCookies();
 
-    expect(getAllMock).toHaveBeenCalledTimes(2);
-    expect(getAllMock).toHaveBeenNthCalledWith(1, { url: 'https://site-b.example' });
-    expect(getAllMock).toHaveBeenNthCalledWith(2, { url: 'https://site-a.example' });
+    expect(getAllMock).toHaveBeenCalledWith({ domain: 'site-b.example', partitionKey: {} });
+    expect(getAllMock).toHaveBeenCalledWith({ domain: 'site-a.example', partitionKey: {} });
     expect(results).toHaveLength(2);
   });
 

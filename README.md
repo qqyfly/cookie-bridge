@@ -8,9 +8,10 @@ A lightweight, self-hosted bridge for securely syncing site-scoped browser cooki
 
 - **Site-Scoped Permission Model**: Chrome MV3 extension uses `optional_host_permissions` (`chrome.permissions.request`), triggering Chrome's native security confirmation dialog whenever you authorize a new domain.
 - **Multi-Client Isolation & Concurrency**: Snapshots are keyed by `(user_id, client_id, site_domain)`. Multiple browsers/profiles can sync concurrently without overwriting each other, while same-client concurrent writes serialize cleanly via PostgreSQL `FOR UPDATE` row locks.
+- **Single-Row JSONB Snapshots**: Each `(user_id, client_id, site_domain)` snapshot stores its full deduplicated cookie array (including CHIPS `partition_key` metadata) in `site_sync_states.cookies_json` (`JSONB`).
 - **Idempotent Snapshot Sync**: Normalized SHA-256 `content_hash` comparison skips redundant database writes when cookies have not changed.
-- **CLI-Managed Scoped Bearer Tokens**: Generate, list, and revoke `cb_live_...` API tokens directly via the server CLI. Only SHA-256 digests are persisted in PostgreSQL.
-- **Scraper-Ready PostgreSQL Views**: Built-in `v_latest_site_cookies` and `v_latest_site_cookie_headers` views return unexpired cookies from the most recently synced non-empty client per site, preventing cross-client session mixing.
+- **CLI-Managed Scoped Bearer Tokens**: Generate, list, and revoke `cb_live_...` API tokens directly via the server CLI (`cookies:write` for extensions, `cookies:read` for scrapers). Only SHA-256 digests are persisted in PostgreSQL.
+- **Scraper-Ready HTTP Read API & PostgreSQL Views**: Authenticated `GET /api/v1/cookies` (and `v_latest_site_cookies` / `v_latest_site_cookie_headers` views) return unexpired cookies and ready-to-use `Cookie` headers from the most recently synced non-empty client per site.
 - **Config-File Driven**: Uses a clean JSON configuration file (`config.json`) instead of scattering secrets across environment variables.
 
 ---
@@ -24,9 +25,9 @@ A lightweight, self-hosted bridge for securely syncing site-scoped browser cooki
 | - Client B (client_id: uuid2) |                                        +----------+-----------+
 +-------------------------------+                                                   |
                                                                                     v
-+-------------------------------+          SQL (Read Views)              +----------------------+
++-------------------------------+          HTTP / SQL (Read API/Views)   +----------------------+
 | Python API Scrapers (VPS)     |  <-----------------------------------  | Go Sync Server       |
-| (Direct DB now / API later)   |                                        | (net/http + pgx/v5)  |
+| (GET /api/v1/cookies + Token) |     GET /api/v1/cookies                | (net/http + pgx/v5)  |
 +-------------------------------+                                        +----------+-----------+
                                                                                     |
                                                                                     v
@@ -42,7 +43,7 @@ A lightweight, self-hosted bridge for securely syncing site-scoped browser cooki
 
 ```text
 cookie-bridge/
-├── extension/          # Chrome Manifest V3 extension (next step)
+├── extension/          # Chrome Manifest V3 extension
 ├── server/             # Go sync server + CLI token management
 │   ├── cmd/server/     # Application entrypoint (`serve`, `token`)
 │   ├── internal/       # Config, auth, models, repository, service, handlers
@@ -51,7 +52,9 @@ cookie-bridge/
 ├── sdk-python/         # Python client SDK for VPS scrapers (planned)
 ├── migrations/         # PostgreSQL schema & rollback SQL scripts
 │   ├── 001_init.sql
-│   └── 001_init_down.sql
+│   ├── 001_init_down.sql
+│   ├── 002_jsonb_cookies.sql
+│   └── 002_jsonb_cookies_down.sql
 ├── LICENSE
 └── README.md
 ```
@@ -60,10 +63,11 @@ cookie-bridge/
 
 ## Roadmap & Status
 
-- [x] PostgreSQL schema, views, and rollback scripts (`migrations/`)
-- [x] Go sync server, Bearer token auth, CLI token commands, and unit tests (`server/`)
-- [ ] Chrome Manifest V3 extension with per-site permission prompt (`extension/`)
-- [ ] Read API (`GET /api/v1/cookies`) & Python scraper SDK (`sdk-python/`)
+- [x] PostgreSQL schema, JSONB snapshot storage, views, and rollback scripts (`migrations/`)
+- [x] Go sync server, Bearer token auth, CLI token commands, and unit/integration tests (`server/`)
+- [x] Chrome Manifest V3 extension with per-site permission prompt & background sync (`extension/`)
+- [x] Read API (`GET /api/v1/cookies`, `GET /api/v1/cookies/sites`) with `cookies:read` token scope & `allowed_sites` enforcement
+- [ ] Python scraper SDK (`sdk-python/`)
 
 ---
 
@@ -76,7 +80,7 @@ cookie-bridge/
 
 ### 1. Initialize PostgreSQL
 
-Create a dedicated database role and database, then apply the initial migration:
+Create a dedicated database role and database, then apply the migrations:
 
 ```sql
 CREATE ROLE cookie_bridge WITH LOGIN PASSWORD 'CHANGE_ME';
@@ -86,7 +90,8 @@ CREATE DATABASE cookie_bridge OWNER cookie_bridge ENCODING 'UTF8';
 ```bash
 psql "postgres://cookie_bridge:CHANGE_ME@127.0.0.1:5432/cookie_bridge?sslmode=disable" \
   -v ON_ERROR_STOP=1 \
-  -f migrations/001_init.sql
+  -f migrations/001_init.sql \
+  -f migrations/002_jsonb_cookies.sql
 ```
 
 ### 2. Configure the Go Server
@@ -126,7 +131,7 @@ go test -v -race ./...
 go build -o bin/cookie-bridge-server ./cmd/server
 ```
 
-### 4. Issue an API Token via CLI
+### 4. Issue API Tokens via CLI
 
 Generate a write-scoped token for a browser client (plaintext token is displayed once):
 
@@ -136,6 +141,17 @@ Generate a write-scoped token for a browser client (plaintext token is displayed
   --user pierre \
   --name macbook-chrome \
   --scopes cookies:write
+```
+
+Generate a read-scoped token for a Python scraper (optionally restricted to specific sites):
+
+```bash
+./bin/cookie-bridge-server token create \
+  --config config.json \
+  --user pierre \
+  --name vps-scraper \
+  --scopes cookies:read \
+  --sites example.com
 ```
 
 Manage existing tokens:
@@ -167,12 +183,39 @@ curl -H "Authorization: Bearer <YOUR_TOKEN>" http://127.0.0.1:8080/api/v1/auth/v
 | `GET /healthz` | None | Service & PostgreSQL health check |
 | `GET /api/v1/auth/verify` | Any valid token | Verify token validity and inspect scopes |
 | `POST /api/v1/sync/cookies` | `cookies:write` | Atomically sync a site's cookie snapshot for a `client_id` |
+| `GET /api/v1/cookies` | `cookies:read` | Fetch latest unexpired `cookie_header` and structured `cookies` array for `?site_domain=...` (`client_id`, `include_expired` optional) |
+| `GET /api/v1/cookies/sites` | `cookies:read` | List synced sites visible to the token's `allowed_sites` |
 
 ---
 
-## Reading Cookies from PostgreSQL (Scrapers)
+## Reading Cookies from Python Scrapers & PostgreSQL
 
-While the Go read endpoint is deferred to a later iteration, Python scrapers can query the built-in read views directly:
+### Option A: Authenticated HTTP API (Recommended for Remote Scrapers)
+
+```python
+import requests
+
+resp = requests.get(
+    "http://127.0.0.1:8080/api/v1/cookies",
+    params={"site_domain": "example.com"},
+    headers={"Authorization": "Bearer <READ_TOKEN>"},
+    timeout=10,
+)
+resp.raise_for_status()
+data = resp.json()
+
+# 1. Direct Cookie header
+r1 = requests.get("https://example.com/api/me", headers={"Cookie": data["cookie_header"]})
+
+# 2. Or load structured attributes into requests.Session
+session = requests.Session()
+for c in data["cookies"]:
+    session.cookies.set(c["name"], c["value"], domain=c["domain"], path=c["path"])
+```
+
+### Option B: Direct PostgreSQL Views
+
+Python scrapers with direct DB access can also query the built-in read views directly:
 
 ```sql
 -- Ready-to-use HTTP Cookie header string from the latest active client:
@@ -192,7 +235,7 @@ WHERE user_id = 'pierre' AND site_domain = 'example.com';
 
 - Always place the Go server behind a TLS-terminating reverse proxy (e.g., Caddy or Nginx) in production; bind `listen_addr` to `127.0.0.1:8080`.
 - Keep `server/config.json` out of version control (already ignored in `.gitignore`).
-- Server access logs intentionally omit `Authorization` headers and cookie values.
+- Server access logs intentionally omit `Authorization` headers, query parameters, and cookie values.
 
 ---
 

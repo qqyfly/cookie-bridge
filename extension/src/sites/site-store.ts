@@ -1,4 +1,9 @@
-import { isSiteSyncStatus, siteOriginPermissionPattern, type Site, type SiteSyncStatus } from './site';
+import {
+  allPermissionPatternsForSite,
+  isSiteSyncStatus,
+  type Site,
+  type SiteSyncStatus,
+} from './site';
 import { sortSitesNewestFirst } from './site-list';
 
 const STORAGE_KEY = 'cookiesync.sites';
@@ -55,7 +60,14 @@ export async function removeSiteAndPermission(origin: string): Promise<Site[]> {
   const updated = currentSites.filter((site) => site.origin !== origin);
   await saveSites(updated);
   if (chrome?.permissions?.remove) {
-    await chrome.permissions.remove({ origins: [siteOriginPermissionPattern(origin)] });
+    const stillNeeded = new Set(
+      updated.flatMap((site) => allPermissionPatternsForSite(site.origin)),
+    );
+    const toRemove = allPermissionPatternsForSite(origin)
+      .filter((pattern) => !stillNeeded.has(pattern));
+    if (toRemove.length > 0) {
+      await chrome.permissions.remove({ origins: toRemove });
+    }
   }
   return updated;
 }

@@ -27,5 +27,5 @@
     "type": "module"
   },
   "permissions": ["storage", "contextMenus", "activeTab", "cookies", "alarms"],
-  "optional_host_permissions": ["http://*/*", "https://*/*"]
+  "optional_host_permissions": ["*://*/*"]
 }

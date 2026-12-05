@@ -1,4 +1,10 @@
 import { normalizeServerUrl } from '../settings/server-url';
+import { getRegistrableDomain } from '../sites/site';
+
+export interface SyncCookiePartitionKey {
+  top_level_site?: string;
+  has_cross_site_ancestor?: boolean;
+}
 
 export interface SyncCookiePayload {
   name: string;
@@ -11,6 +17,7 @@ export interface SyncCookiePayload {
   same_site: string;
   host_only: boolean;
   session: boolean;
+  partition_key?: SyncCookiePartitionKey;
 }
 
 export interface SyncCookiesRequest {
@@ -52,7 +59,7 @@ export interface SyncSiteParams {
 export type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 
 /**
- * Extracts and normalizes the bare hostname required by Go's NormalizeSiteDomain
+ * Extracts and normalizes the bare hostname from an origin or host string
  * (e.g. "https://Example.COM:8443/path" -> "example.com").
  */
 export function extractSiteDomain(originOrHost: string): string {
@@ -76,6 +83,15 @@ export function extractSiteDomain(originOrHost: string): string {
 }
 
 /**
+ * Resolves the canonical server-side site_domain bucket for an authorized origin
+ * (e.g. "https://www.example.com" -> "example.com", "https://app.example.co.uk" -> "example.co.uk").
+ */
+export function resolveSiteDomain(originOrHost: string): string {
+  const host = extractSiteDomain(originOrHost);
+  return getRegistrableDomain(host) || host;
+}
+
+/**
  * Converts Chrome's camelCase cookie object into the snake_case payload expected by Go.
  */
 export function mapChromeCookieToPayload(cookie: chrome.cookies.Cookie): SyncCookiePayload {
@@ -95,6 +111,19 @@ export function mapChromeCookieToPayload(cookie: chrome.cookies.Cookie): SyncCoo
     payload.expiration_date = cookie.expirationDate;
   }
 
+  if (cookie.partitionKey) {
+    const pk: SyncCookiePartitionKey = {};
+    if (typeof cookie.partitionKey.topLevelSite === 'string' && cookie.partitionKey.topLevelSite) {
+      pk.top_level_site = cookie.partitionKey.topLevelSite;
+    }
+    if (typeof cookie.partitionKey.hasCrossSiteAncestor === 'boolean') {
+      pk.has_cross_site_ancestor = cookie.partitionKey.hasCrossSiteAncestor;
+    }
+    if (pk.top_level_site !== undefined || pk.has_cross_site_ancestor !== undefined) {
+      payload.partition_key = pk;
+    }
+  }
+
   return payload;
 }
 
@@ -102,7 +131,7 @@ export function buildSyncCookiesRequest(params: Omit<SyncSiteParams, 'serverUrl'
   return {
     client_id: params.clientId.trim(),
     client_name: params.clientName.trim(),
-    site_domain: extractSiteDomain(params.siteOrigin),
+    site_domain: resolveSiteDomain(params.siteOrigin),
     synced_at: (params.syncedAt ?? new Date()).toISOString(),
     cookies: params.cookies.map(mapChromeCookieToPayload),
   };
