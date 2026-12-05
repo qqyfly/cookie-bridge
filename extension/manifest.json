@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "CookieSync",
-  "version": "0.2.0",
+  "version": "0.4.0",
   "description": "Securely sync site-scoped cookies from selected websites to your self-hosted Cookie Bridge server.",
   "icons": {
     "16": "icons/icon-16.png",
